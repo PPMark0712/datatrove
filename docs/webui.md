@@ -19,15 +19,17 @@ cd webui
 bash run.sh
 ```
 
-浏览器访问 `http://localhost:7860`（或 `http://服务器IP:7860`）。
+浏览器访问 `http://localhost:7860`（默认仅监听回环地址）。
 
 ### 配置
 
-编辑 `webui/run.sh`：
+在启动服务的终端中设置环境变量，再运行启动脚本。
 
 ```bash
 # 账号密码（格式 "用户名:密码"，多个用逗号分隔）
-export WEBUI_AUTH="admin:datatrove2024"
+read -rsp "WebUI password: " webui_password; echo
+export WEBUI_AUTH="admin:${webui_password}"
+unset webui_password
 
 # 服务端口
 export WEBUI_PORT=7860
@@ -38,7 +40,7 @@ export WEBUI_PORT=7860
 
 ### 远程访问
 
-- 直接访问：确保服务器防火墙放行端口
+- 直接访问：在受控内网部署时设置 `WEBUI_HOST=0.0.0.0` 和自己的登录密码，允许客户端访问所选端口
 - SSH 隧道：`ssh -L 7860:localhost:7860 服务器`，然后访问 `localhost:7860`
 
 ## 界面布局

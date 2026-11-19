@@ -24,7 +24,15 @@ APP_TITLE = "领域大模型训练数据筛选与质量评估平台"
 
 
 def parse_auth(value):
-    return [tuple(pair.strip().split(":", 1)) for pair in value.split(",") if ":" in pair]
+    if not value:
+        return []
+    accounts = []
+    for pair in value.split(","):
+        username, separator, password = pair.strip().partition(":")
+        if not separator or not username or not password:
+            raise ValueError("WEBUI_AUTH 需要使用 用户名:密码 格式，多个账号以逗号分隔")
+        accounts.append((username, password))
+    return accounts
 
 
 def build_app():
@@ -461,6 +469,7 @@ def build_app():
 
 
 if __name__ == "__main__":
+    accounts = parse_auth(os.environ.get("WEBUI_AUTH", "admin:datatrove2024"))
     # The worker belongs to this server process; stale running states cannot resume
     # by themselves after a server restart.
     for task in list_tasks():
@@ -469,7 +478,7 @@ if __name__ == "__main__":
     build_app().launch(
         server_name=os.environ.get("WEBUI_HOST", "127.0.0.1"),
         server_port=int(os.environ.get("WEBUI_PORT", "7860")),
-        auth=parse_auth(os.environ.get("WEBUI_AUTH", "admin:datatrove2024")) or None,
+        auth=accounts or None,
         auth_message=f"{APP_TITLE} · 请登录",
         share=False, css=CUSTOM_CSS,
         theme=gr.themes.Soft(primary_hue="indigo", neutral_hue="slate",

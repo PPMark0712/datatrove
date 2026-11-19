@@ -24,6 +24,32 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= .github/workflows/*.yml
 
+  webui_startup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[webui]"
+      - name: Start the authenticated WebUI from outside the checkout
+        working-directory: ${{ runner.temp }}
+        env:
+          WEBUI_HOST: 127.0.0.1
+          WEBUI_PORT: "17865"
+          WEBUI_AUTH: smoke:ci-only
+          GRADIO_ANALYTICS_ENABLED: "False"
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/webui/run.sh" >webui.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          url="http://127.0.0.1:$WEBUI_PORT"
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$url/" >/dev/null || { cat webui.log; exit 1; }
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/config")" = 401
+          curl -fsS -c cookies -d 'username=smoke&password=ci-only' "$url/login" >/dev/null
+          curl -fsS -b cookies "$url/config" | python -c 'import json, sys; assert json.load(sys.stdin)["components"]'
+
   check_code_quality:
     runs-on: ubuntu-latest
     steps:
