@@ -78,14 +78,18 @@ def result_view(task):
         stats.append(["FCD 打分后（采样前）", row_count((Path(task.work_dir) / "fcd" / "annotated").glob("*.jsonl"))])
     stats.append(["最终输出", output])
     removed = max(total - output, 0)
-    summary = f"**输入 {total:,} 条 → 输出 {output:,} 条** · 减少 {removed:,} 条"
-    if total:
-        summary += f" · 保留率 {output / total:.1%}"
+    retention = f"{output / total:.1%}" if total else "—"
+    metrics = [("输入记录", f"{total:,}"), ("最终输出", f"{output:,}"),
+               ("减少记录", f"{removed:,}"), ("保留率", retention)]
+    summary = '<dl class="result-metrics">' + "".join(
+        f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics
+    ) + "</dl>"
     if not output:
-        summary += "\n\n所有记录均被过滤或未被采样选中；任务已正常结束。"
+        summary += "<p>任务已完成，没有记录通过过滤或采样。</p>"
     if config.get("sample"):
         sample = config["sample"]
-        summary += f'\n\n采样：**{sample["method"]}** · 保留比例 **{sample["sample_rate"]:.0%}**（相对于采样前数据）'
+        summary += (f'<p>采样策略 {escape(str(sample["method"]))} · '
+                    f'目标采样率 {sample["sample_rate"]:.0%}（相对于采样前记录）</p>')
     return summary, stats, output
 
 

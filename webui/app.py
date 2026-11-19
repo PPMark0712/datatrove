@@ -49,32 +49,31 @@ def build_app():
                     with gr.Column(elem_classes="sidebar-scroll"):
                         tasks = gr.Radio(choices=task_choices(), label="任务", show_label=False,
                                          elem_classes="item-list", interactive=True)
-                    create_task = gr.Button("+ 新建任务", elem_classes="add-button", interactive=False)
                 refresh_lists = gr.Button("刷新列表", size="sm")
 
             with gr.Column(scale=1, elem_id="main-panel"):
                 with gr.Column(visible=True, elem_classes="idle-panel") as idle_panel:
-                    gr.HTML('<div class="empty-state"><div class="eyebrow">DATA WORKSPACE</div>'
-                            '<h2>从一个数据集开始</h2><p>选择左侧数据集查看内容，或导入 JSONL / ZIP 文件。</p>'
-                            '<p>创建任务后，可进行质量过滤、去重、难度打分和采样。</p></div>')
+                    gr.HTML('<div class="empty-state"><h2>数据工作台</h2>'
+                            '<p>导入 JSONL 或 ZIP 开始处理，或选择已有任务查看进度和结果。</p></div>')
                 with gr.Column(visible=False) as dataset_panel:
                     dataset_header = gr.HTML()
                     with gr.Row(elem_classes="name-actions"):
                         dataset_new_name = gr.Textbox(label="数据集名称", scale=5, max_lines=1)
                         rename_ds = gr.Button("重命名", scale=1)
+                    create_task = gr.Button("使用此数据集新建任务", variant="primary")
                     dataset_preview = Preview("dataset")
-                    gr.Markdown("点击左侧 **新建任务**，使用此数据集的副本进行处理。")
                 with gr.Column(visible=False) as task_panel:
                     task_status = gr.HTML()
-                    with gr.Row(elem_classes="name-actions"):
-                        task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
-                        rename_job = gr.Button("重命名", scale=1)
-                        delete_job = gr.Button("删除任务", variant="stop", scale=1)
-                    with gr.Group(visible=False) as delete_dialog:
-                        gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
-                        with gr.Row():
-                            confirm_delete = gr.Button("确认删除", variant="stop")
-                            cancel_delete = gr.Button("取消")
+                    with gr.Accordion("任务管理", open=False):
+                        with gr.Row(elem_classes="name-actions"):
+                            task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
+                            rename_job = gr.Button("重命名", scale=1)
+                            delete_job = gr.Button("删除任务", variant="stop", scale=1)
+                        with gr.Group(visible=False) as delete_dialog:
+                            gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
+                            with gr.Row():
+                                confirm_delete = gr.Button("确认删除", variant="stop")
+                                cancel_delete = gr.Button("取消")
                     with gr.Tabs(elem_classes="task-tabs") as task_tabs:
                         with gr.Tab("配置与运行", id="config", render_children=True):
                             task_input_info = gr.Markdown()
@@ -113,7 +112,7 @@ def build_app():
                                 resume = gr.Button("继续运行")
                                 stop = gr.Button("停止", variant="stop", interactive=False)
                         with gr.Tab("结果与分析", id="results", render_children=True):
-                            result_summary = gr.Markdown()
+                            result_summary = gr.HTML()
                             with gr.Row():
                                 download = gr.Button("下载结果 ZIP")
                                 save = gr.Button("保存为数据集")
@@ -192,7 +191,7 @@ def build_app():
             return [
                 gr.update(choices=dataset_choices(), value=ds if mode == "dataset" else None),
                 gr.update(choices=task_choices(), value=tid or None),
-                gr.update(interactive=bool(ds)),
+                gr.update(interactive=bool(ds) and mode == "dataset"),
                 gr.update(visible=mode == "idle"), gr.update(visible=mode == "dataset"),
                 gr.update(visible=mode == "task"), header, ds,
                 status_html(task) if task else "", task.get_display_name() if task else "",
@@ -205,7 +204,7 @@ def build_app():
                           interactive=bool(task) and not busy),
                 gr.update(interactive=bool(task) and state.get("status") in ("error", "stopped")),
                 gr.update(interactive=state.get("status") == "running"),
-                gr.update(interactive=done), gr.update(interactive=done and bool(output)), state,
+                gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
                 config_hint(values), gr.update(visible=scored), gr.update(interactive=not busy), score_options(task),
                 gr.update(value=False, visible=bool(task) and state.get("status") != "created" and not busy),
             ] + [dict(control, value=value) for value, control in zip(values, controls)] + dataset_preview.reset() + result_preview.reset(bool(output))
@@ -224,8 +223,8 @@ def build_app():
 
         show_view(datasets.input(lambda ds: (ds or "", "", "dataset" if ds else "idle"),
                                  datasets, selection, show_progress="hidden", concurrency_id="view-state"))
-        show_view(tasks.input(lambda tid, ds: (ds, tid or "", "task" if tid else "idle"),
-                              [tasks, current_dataset], selection, show_progress="hidden", concurrency_id="view-state"))
+        show_view(tasks.input(lambda tid: ("", tid or "", "task" if tid else "idle"),
+                              tasks, selection, show_progress="hidden", concurrency_id="view-state"))
 
         def remember_config(tid, task_drafts, *values):
             busy = bool(tid) and Task(tid).get_status().get("status") in ("running", "stopping")
@@ -238,16 +237,22 @@ def build_app():
                           [drafts, config_feedback] + config_inputs,
                           show_progress="hidden", concurrency_id="view-state")
 
-        def new_task(ds):
+        def new_task(ds, mode):
+            if not ds or mode != "dataset":
+                raise gr.Error("请先选择要处理的数据集")
             try:
                 task = create_task_from_workspace(ds)
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             return ds, task.task_id, "task"
 
-        show_view(create_task.click(new_task, current_dataset, selection))
-        refresh_lists.click(lambda: (gr.update(choices=dataset_choices()), gr.update(choices=task_choices())),
-                            outputs=[datasets, tasks], show_progress="hidden")
+        show_view(create_task.click(new_task, [current_dataset, current_mode], selection, concurrency_id="view-state"))
+        def refresh_choices():
+            return gr.update(choices=dataset_choices()), gr.update(choices=task_choices())
+
+        for event in (app.load, refresh_lists.click):
+            event(refresh_choices, outputs=[datasets, tasks], show_progress="hidden",
+                  concurrency_id="view-state")
         add_dataset.click(lambda: (gr.update(visible=True), None, "", next_dataset_name()),
                           outputs=[add_dialog, upload, directory, new_name], show_progress="hidden")
         cancel_add.click(lambda: (gr.update(visible=False), None, ""),
@@ -331,7 +336,7 @@ def build_app():
                                concurrency_id="view-state"))
         show_view(stop.click(lambda tid: Task(tid).stop(), current_task))
         def poll(tid, previous, task_drafts, force=False):
-            unchanged = (gr.skip(),) * (19 + len(config_inputs))
+            unchanged = (gr.skip(),) * len(poll_outputs)
             # Refresh the task list even when browsing a dataset, so jobs don't
             # appear stuck in "running" until they are selected again.
             choices = gr.update(choices=task_choices())
@@ -353,7 +358,7 @@ def build_app():
                           interactive=not busy),
                 gr.update(interactive=state.get("status") in ("error", "stopped")),
                 gr.update(interactive=state.get("status") == "running"),
-                gr.update(interactive=done), gr.update(interactive=done and bool(output)), state,
+                gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
                 gr.update(selected="results") if done and previous and previous.get("status") in ("running", "stopping") else gr.skip(),
                 gr.update(choices=dataset_choices()), config_hint(values), gr.update(visible=scored),
                 gr.update(interactive=not busy), score_options(task) if state != previous else gr.skip(),

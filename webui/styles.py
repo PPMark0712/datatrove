@@ -205,4 +205,20 @@ button:focus-visible { outline: 3px solid #a5b4fc !important; outline-offset: 3p
     .name-actions { gap: 8px !important; }
     .name-actions > button { min-width: 88px !important; }
 }
+
+.result-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.result-metrics > div { background: var(--background-fill-secondary); border-radius: 8px; padding: 12px 16px; }
+.result-metrics dt { color: var(--body-text-color-subdued); font-size: 13px; }
+.result-metrics dd { margin: 4px 0 0; font: 600 clamp(18px, 2vw, 26px)/1.25 system-ui, sans-serif;
+    font-variant-numeric: tabular-nums; color: var(--body-text-color); overflow-wrap: anywhere; }
+.result-metrics + p { margin: 10px 0 0; font-size: 13px; color: var(--body-text-color-subdued); }
+@media (max-width: 800px) {
+    .result-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+}
+@media (max-width: 560px) {
+    #sidebar { height: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px !important; }
+    #sidebar .sidebar-section { border: 0; padding: 0; }
+    #sidebar .sidebar-scroll { max-height: 96px; }
+    #sidebar > button { grid-column: 1 / -1; }
+}
 """

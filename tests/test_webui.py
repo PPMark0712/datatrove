@@ -169,3 +169,17 @@ def test_rerun_requires_explicit_confirmation(task, monkeypatch):
     task.set_status('created')
     start(task.task_id, False, *handlers.config_values(task))
     assert len(launches) == 2
+
+def test_create_task_uses_visible_dataset(task):
+    dataset = Path(tm.WORKSPACE_DIR) / "sample"
+    dataset.mkdir()
+    (dataset / "input.jsonl").write_text('{"text":"sample"}\n', encoding="utf-8")
+    ui = webapp.build_app()
+    create = next(fn.fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "new_task")
+    previous = set(Path(tm.TASKS_DIR).iterdir())
+    with pytest.raises(Exception, match="请先选择"):
+        create(dataset.name, "task")
+    assert set(Path(tm.TASKS_DIR).iterdir()) == previous
+    _, tid, mode = create(dataset.name, "dataset")
+    assert mode == "task"
+    assert tm.Task(tid).count_input_rows() == 1
