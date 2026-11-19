@@ -1,27 +1,33 @@
-# Datatrove (Extended)
+# DataTrove 数据筛选与质量评估平台
 
-基于 [HuggingFace Datatrove](https://github.com/huggingface/datatrove) 框架扩展的数据筛选与采样工具集，用于大规模文本数据的质量评估和智能采样。
+本项目基于 Hugging Face DataTrove，为训练语料提供中英文清洗、英文词汇难度筛选（FCD）和中文生成复杂度筛选（CDF-GC）。同一套处理步骤可以从 Web 工作台运行，也可以通过命令行批量执行。DataTrove 的执行器、数据读写和基础算子见仓库内的[上游原始 README](README_upstream.md)。
 
-> 原始上游 README 见 [README_upstream.md](README_upstream.md)
+## 启动工作台
 
-## 安装
+从仓库根目录创建 Python 3.12 环境并启动服务：
 
 ```bash
-conda create -n datatrove python=3.12
+conda create -n datatrove python=3.12 pip
 conda activate datatrove
-
-# 基础安装（FCD + 采样 + 合并拆分）
-pip install -e .
-
-# 含 WebUI
-pip install -e ".[webui]"
-
-# 含 GPU 功能（CDF-GC 依存分析）
-pip install -e ".[webui,gpu]"
-
-# 含数据清洗（语言过滤需要 fasttext）
-pip install -e ".[processing]"
+python -m pip install -e ".[workbench]"
+python webui/app.py
 ```
+
+打开 <http://127.0.0.1:7860>。直接启动时，默认本地账号为 `admin`，密码为 `datatrove2024`。服务器部署可通过 `WEBUI_AUTH` 设置自己的账号密码，`WEBUI_HOST` 和 `WEBUI_PORT` 设置监听地址和端口。Linux 启动脚本、SSH 访问方式见[部署指南](docs/webui.md)。Windows 数据清洗依赖的 fastText 安装步骤见[环境说明](webui/README.md)。
+
+1. 点击「添加数据集」，选择 UTF-8 JSONL 文件、包含 JSONL 的 ZIP，或填写服务进程能读取的目录。每行是一个 JSON 对象，至少包含非空的 `text` 字符串。可以用[示例数据](webui/test_data/test.jsonl)试运行。
+2. 选中数据集，点击「使用此数据集新建任务」。在「配置与运行」选择下表中的处理步骤，准备好对应资源后点击「开始处理」。
+3. 在「结果与分析」查看各阶段记录数和最终保留率，展开预览检查正文和元数据，然后下载 ZIP 或保存为新数据集。「运行日志」可查看处理进度。
+
+## 选择处理流程
+
+| 要完成的任务 | 工作台配置与输出 | 使用文档 |
+|---|---|---|
+| 清洗中文或英文语料 | 选择保留语言，经语言过滤、质量过滤、MinHash 去重和隐私格式化，得到清洗后的 JSONL | [中英文清洗与两种语言的规则](docs/data_cleaning.md) |
+| 按英文词汇难度筛选 | 启用 FCD，在 CPU 上打分。可保留全部分数，或按 Hard、CDF、Random 策略采样 | [FCD 打分与筛选](docs/fcd.md) · [采样策略](docs/sampler.md) |
+| 按中文生成复杂度筛选 | 启用 CDF-GC，配置 CUDA、LTP 模型和 tokenizer，按 GC 分数与 token 预算筛选 | [CDF-GC 资源、运行与输出](docs/cdf_gc.md) |
+
+清洗可以单独运行。与 FCD 联用时仅保留英文，与 CDF-GC 联用时仅保留中文。各专题都提供独立命令行入口。
 
 ## 下载 FCD 词典（最新版 Release）
 
@@ -50,112 +56,14 @@ Windows PowerShell（先激活 datatrove 环境）：
 }
 ```
 
-这些命令使用 GitHub 标记为 Latest 的版本 Release，更新本地词典，不需要本地构建。首次使用前维护者必须上传资源源 ZIP 并发布一个带附件的版本 Release；如果下载返回 404，请检查 [Releases](https://github.com/PPMark0712/datatrove/releases)。NLTK 语料仍需单独安装。
+NLTK 语料和词典是两套资源。安装步骤及打分命令见 [FCD 使用指南](docs/fcd.md)，词典复现与发布见 [资源说明](src/datatrove/pipeline/fcd/build_dict/README.md)。
 
-维护者的一次性资源上传及自动发布流程见 [FCD 资源说明](src/datatrove/pipeline/fcd/build_dict/README.md)。
+## 仓库导航
 
-## 扩展功能
-
-| 模块 | 说明 | 文档 |
-|------|------|------|
-| **FCD** | 英文文本词汇难度评分（词频 + WordNet 概念距离） | [docs/fcd.md](docs/fcd.md) |
-| **CDF-GC** | 文本生成复杂度评分 + CDF 采样（5 维语法指标） | [docs/cdf_gc.md](docs/cdf_gc.md) |
-| **Samplers** | 通用采样框架：CDF / Hard / Random，支持按文档数或 token 数 | [docs/sampler.md](docs/sampler.md) |
-| **Data Cleaning** | 数据清洗：语言过滤 + 质量过滤 + MinHash 去重 | [docs/data_cleaning.md](docs/data_cleaning.md) |
-| **Merge & Split** | 文件合并与拆分 | `pipeline/merge_split/` |
-| **WebUI** | Web 数据筛选平台（上传 → 配置 → 处理 → 下载） | [docs/webui.md](docs/webui.md) |
-
-## 快速使用
-
-### 计算 FCD 分数
-
-```bash
-python scripts/calc_score/calc_fcd.py \
-    --input_path /path/to/jsonl_folder \
-    --output_path /path/to/output \
-    --tasks 1 --workers 1
-```
-
-### CDF-GC 筛选（完整流水线）
-
-```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-python scripts/data_select/cdf_gc.py \
-    --input_path /path/to/jsonl_folder \
-    --output_path /path/to/output \
-    --tasks 64 --workers 32 \
-    --workers_per_gpu 4 \
-    --sample_rate 0.2 \
-    --ltp_model_path /path/to/LTP/small \
-    --tokenizer_path /path/to/tokenizer.json
-```
-
-### 采样
-
-```bash
-# CDF 采样（基于预计算分数）
-python scripts/sample/cdf_sample.py \
-    --input_path /path/to/data --score_path /path/to/scores \
-    --output_path /path/to/output --sample_rate 0.2
-
-# Hard 采样（取 top）
-python scripts/sample/hard_sample.py \
-    --input_path /path/to/data --score_path /path/to/scores \
-    --output_path /path/to/output --sample_rate 0.2
-
-# 随机采样
-python scripts/sample/random_sample.py \
-    --input_path /path/to/data \
-    --output_path /path/to/output --sample_rate 0.2
-```
-
-### 文件合并与拆分
-
-```bash
-# 拆分为指定文件数
-python scripts/merge_split/split.py \
-    --input_path /path/to/data --output_path /path/to/output \
-    --output_file_count 10
-
-# 拆分，每文件最多 N 行
-python scripts/merge_split/split.py \
-    --input_path /path/to/data --output_path /path/to/output \
-    --max_rows_per_file 5000
-
-# 合并为指定文件数
-python scripts/merge_split/merge.py \
-    --input_path /path/to/data --output_path /path/to/output \
-    --output_file_count 4
-```
-
-## 全部脚本
-
-| 脚本 | 功能 |
-|------|------|
-| `scripts/calc_score/calc_fcd.py` | 计算 FCD 分数 |
-| `scripts/calc_score/calc_ppl.py` | 计算困惑度 |
-| `scripts/calc_score/count_tokens.py` | 统计 token 数 |
-| `scripts/calc_score/fineweb_edu.py` | 计算 FineWeb-Edu 分数 |
-| `scripts/data_select/cdf_gc.py` | CDF-GC 完整流水线 |
-| `scripts/data_select/eta_dacp.py` | ETA-DACP 数据筛选 |
-| `scripts/sample/cdf_sample.py` | CDF 采样 |
-| `scripts/sample/hard_sample.py` | Hard 采样 |
-| `scripts/sample/random_sample.py` | 随机采样 |
-| `scripts/merge_split/split.py` | 文件拆分 |
-| `scripts/merge_split/merge.py` | 文件合并 |
-| `scripts/sort/sort_data_by_score.py` | 按分数排序 |
-| `scripts/data_clean/data_cleaning.py` | 数据清洗 |
-
-## 通用参数
-
-大多数脚本共享以下参数（`merge.py` 使用独立参数，见 `--help`）：
-
-| 参数 | 说明 | 默认值 |
-|------|------|--------|
-| `--input_path` | 输入 JSONL 文件夹 | — |
-| `--glob_pattern` | 文件匹配模式 | 全部 |
-| `--output_path` | 输出文件夹 | — |
-| `--tasks` | 任务数（数据分片数） | 32 |
-| `--workers` | 并行 worker 数 | 32 |
-| `--limit` | 每 worker 最大处理数（测试用） | -1 |
-| `--rerun` | 忽略检查点重跑 | False |
+| 位置 | 内容 |
+|---|---|
+| [docs/](docs/) | 部署、算法和使用指南，以及[命令行工具索引](docs/cli.md) |
+| [webui/](webui/) | 工作台、示例数据和[演示流程](webui/DEMO.md) |
+| [scripts/](scripts/) | 清洗、打分、采样、拆分与合并的命令行入口 |
+| [src/datatrove/pipeline/](src/datatrove/pipeline/) | DataTrove 流水线算子和本项目的筛选实现 |
+| [tests/](tests/) | 工作台与处理流程的回归测试 |

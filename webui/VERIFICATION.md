@@ -92,7 +92,7 @@
 
 ## 2026-10-27 Windows 前端回归
 
-- 环境：独立 Conda `datatrove`，Python 3.12.16、Gradio 6.30.0，仓库以 editable 方式安装；`pip check` 通过。可复建依赖见根目录 `environment-webui.yml`。NLTK 四项资源已下载至 `webui/.cache/nltk_data`。
+- 环境：独立 Conda `datatrove`，Python 3.12.16、Gradio 6.30.0，仓库以 editable 方式安装；`pip check` 通过。当前等效安装入口为根目录 [pyproject.toml](../pyproject.toml) 的 `workbench-test` extra。NLTK 四项资源已下载至 `webui/.cache/nltk_data`。
 - `tests/test_webui.py` 四项回归通过：关闭 FCD 后可取消已勾选的采样；续跑提交成功后清除当前任务草稿并恢复保存配置，提交失败与其他任务草稿不受影响；重复查看结果不重新读取 JSONL，文件变化或删除后更新统计；实际启动 Windows 父子进程，点击停止对应的后端操作后，两者均退出且任务变为已停止。
 - 浏览器在隔离任务目录与 `127.0.0.1:7861` 上复验：先启用 FCD 和采样，再关闭 FCD，采样复选框仍可操作；取消采样成功。将进程数草稿改为 16 后继续运行，表单恢复为保存的 4，任务配置中的 workers 同为 4，临时任务完成。该任务仅验证恢复、结果整理与 UI 事件，不执行清洗或打分。
 - 使用生成的 200,000 条、22,600,000 字节 JSONL 检查统计缓存：首次约 0.1214 秒，再次约 0.0005 秒。此数据仅反映本机单文件统计，不作为完整流水线吞吐指标；首次查看仍需扫描数据。

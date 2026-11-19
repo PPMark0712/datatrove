@@ -2,6 +2,16 @@
 
 完整的文本数据清洗流水线，包含语言过滤、质量过滤和 MinHash 模糊去重三个阶段。每个阶段的输出作为下一个阶段的输入，被过滤的文档会保存到 `removed/` 子目录供审计。
 
+## 选择保留语言
+
+| 输入与目的 | 命令行参数 | 下一步 |
+|---|---|---|
+| 中文语料 | `--languages zh` | 将 `3_minhash_deduplication/zh/4_result/output/` 作为 [CDF-GC](cdf_gc.md) 的输入 |
+| 英文语料 | `--languages en` | 将 `3_minhash_deduplication/en/4_result/output/` 作为 [FCD](fcd.md) 的输入 |
+| 混合语料 | `--languages zh en` | 保留两种语言，分别执行质量过滤和去重 |
+
+在工作台启用「数据清洗」并勾选保留语言即可。WebUI 默认中英文都保留，独立命令行脚本默认仅保留中文。输入为含 `text` 字段的 JSONL；首次运行需要语言识别模型，离线部署应提前准备。Windows 的 fastText 安装方法见[环境说明](../webui/README.md)。
+
 ## 整体流程
 
 ```
@@ -101,7 +111,7 @@
 2. **桶匹配**：在每个桶内查找签名完全相同的文档对，14 个桶独立并行处理
 3. **聚类**：Union-Find 算法将重复对聚合为簇，每簇仅保留一篇文档
 4. **过滤输出**：根据聚类结果移除重复文档，同时进行：
-   - Token 计数（使用目标 LLM 的 tokenizer）
+   - Token 计数（提供 `--tokenizer_path` 时启用）
    - PII 脱敏（邮件地址、公网 IP 替换为虚拟值）
 
 ## 使用
@@ -138,7 +148,7 @@ output_path/
 │   └── {language}/
 │       ├── 1_signatures/          # MinHash 签名
 │       ├── 2_buckets/             # 桶匹配结果
-│       ├── 3_clusters/            # 聚类结果
+│       ├── 3_remove_ids/          # 待移除的重复记录 ID
 │       └── 4_result/
 │           └── output/            # 最终去重结果
 └── logs/

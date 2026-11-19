@@ -45,6 +45,26 @@ webui = [
   "gradio>=6.26,<7",
   "matplotlib",
 ]
+# CPU environment for the desktop/server workbench, including cleaning.
+workbench = [
+  "datatrove[webui,cli]",
+  "fasttext-numpy2-wheel; sys_platform != 'win32'",
+  "fasteners",
+  "ftfy",
+  "regex",
+  "xxhash",
+  "tldextract",
+  "trafilatura>=1.8.0,<1.12.0",
+  "inscriptis",
+  "pyahocorasick",
+  "zstandard",
+  "spacy>=3.8",
+]
+workbench-test = [
+  "datatrove[workbench]",
+  "pytest",
+  "psutil",
+]
 cli = [
   "rich",
 ]

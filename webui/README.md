@@ -2,10 +2,10 @@
 
 ## 启动
 
-在仓库根目录运行（Python 3.10+，Gradio 6.26.x）：
+在仓库根目录运行（推荐 Python 3.12）：
 
 ```bash
-python -m pip install -e ".[webui]"
+python -m pip install -e ".[workbench]"
 python -m nltk.downloader -d webui/.cache/nltk_data \
   wordnet stopwords punkt_tab averaged_perceptron_tagger_eng
 WEBUI_AUTH="1:1" python webui/app.py
@@ -15,9 +15,12 @@ WEBUI_AUTH="1:1" python webui/app.py
 
 数据清洗还依赖 datatrove 的语言识别模型、分词器和过滤器依赖；首次运行可能下载模型。FCD 的 [词典资源](../src/datatrove/pipeline/fcd/build_dict/README.md)可直接从版本 Release 下载 `fcd_data.zip` 并解压到 `src/datatrove/pipeline/fcd/build_dict/`；整个 data 目录不纳入 Git，普通用户无需本地构建。NLTK 语料使用上述命令安装。可用 `NLTK_DATA` 指向已有语料目录。
 
-Windows 本地验证环境可在仓库根目录执行 `conda env create -f environment-webui.yml`，然后 `conda activate datatrove`。PowerShell 启动命令为：
+Windows 本地开发与回归测试可在仓库根目录用 PowerShell 执行：
 
 ```powershell
+conda create -n datatrove python=3.12 pip
+conda activate datatrove
+python -m pip install -e ".[workbench-test]"
 $env:WEBUI_AUTH="1:1"
 python webui/app.py
 ```

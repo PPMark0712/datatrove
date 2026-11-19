@@ -43,7 +43,7 @@ FCD 计算依赖三个数据文件，位于 `pipeline/fcd/build_dict/data/`。�
 | `dis_to_basic.txt` | WordNet synset 到基础词的最短距离 |
 | `word_freq.txt` | 基于 Google Ngram 的词频表 |
 
-获取方式见 `src/datatrove/pipeline/fcd/build_dict/README.md`。
+从[项目首页](../README.md)下载并校验 Release 词典 ZIP。第四个文件 `oxford_5000.csv` 是复现基础词表的输入。构建方法见[词典资源说明](../src/datatrove/pipeline/fcd/build_dict/README.md)。
 
 ## 核心算子
 
@@ -61,16 +61,24 @@ FCD 计算依赖三个数据文件，位于 `pipeline/fcd/build_dict/data/`。�
 | `agg_top_weight` | 0.7 | top 分位的权重 |
 | `noun_weight` | 0.7 | 名词难度在最终分数中的权重 |
 
-## 使用
+## 从打分到筛选
+
+工作台中选择英文数据集，启用 FCD。若同时启用清洗，保留语言只选 `en`。只打分时，每条输出的 `metadata.fcd_score` 保存难度分；打开「采样」并选择 Hard 可保留各分片中词汇难度较高的一部分。结果页的分布统计采样前全部分数。
+
+以下 Bash 示例从仓库根目录执行，先为样例打分，再按文档数保留一半。首次运行先下载首页列出的词典，并安装 NLTK 语料：
 
 ```bash
+python -m nltk.downloader -d webui/.cache/nltk_data wordnet stopwords punkt_tab averaged_perceptron_tagger_eng
 python scripts/calc_score/calc_fcd.py \
-    --input_path /path/to/jsonl_folder \
-    --output_path /path/to/output_folder \
-    --tasks 32 --workers 32
+    --input_path webui/test_data --glob_pattern "test.jsonl" \
+    --output_path runs/fcd --nltk_path webui/.cache/nltk_data --tasks 1 --workers 1
+python scripts/sample/hard_sample.py \
+    --input_path webui/test_data --glob_pattern "test.jsonl" \
+    --score_path runs/fcd/fcd_score --output_path runs/hard \
+    --sample_rate 0.5 --unit doc --tasks 1 --workers 1
 ```
 
-输出目录下 `fcd_score/` 包含每个 task 对应的分数文件（JSON 数组）。
+命令行打分输出为 `runs/fcd/fcd_score/` 中按分片排列的 JSON 分数数组，采样结果位于 `runs/hard/result/`。两步必须使用相同的输入文件、记录顺序、文件匹配规则和任务分片数，以保持分数与文档对应。Hard 在每个分片中选取分数最高的指定比例，文档数向下取整。
 
 ## 目录结构
 
