@@ -5,6 +5,8 @@ from pathlib import Path
 
 import gradio as gr
 
+from cleaning_audit import audit_metadata
+
 
 PAGE_SIZE = 20
 MAX_ROWS = 100
@@ -12,7 +14,8 @@ HINT = "展开后加载前 20 行，下滑逐页加载；至多预览 100 行（
 
 
 def new_preview(folder):
-    return {"files": [str(p) for p in sorted(Path(folder).glob("*.jsonl"))],
+    source = folder if isinstance(folder, dict) else {"files": [str(p) for p in sorted(Path(folder).glob("*.jsonl"))]}
+    return {**source,
             "file": 0, "offset": 0, "rows": [], "locations": [], "more": True}
 
 
@@ -47,8 +50,12 @@ def load_page(state):
             break
         line, location = record
         item = json.loads(line)
+        if state.get("audit"):
+            item["metadata"] = audit_metadata(item, location[0], state["audit"])
         values = [str(item.get("id", len(state["rows"]) + 1)), str(item.get("text", "")),
                   json.dumps(item.get("metadata", {}), ensure_ascii=False)]
+        if state.get("audit"):
+            values.insert(2, item["metadata"]["filter_reason_description"])
         state["rows"].append([v[:160] + "…" if len(v) > 160 else v for v in values])
         state["locations"].append(location)
     # Probe just one following record, without parsing or retaining its contents.
@@ -63,21 +70,23 @@ def read_detail(state, index):
     with open(path, "rb") as source:
         source.seek(offset)
         item = json.loads(source.readline())
+    if state.get("audit"):
+        item["metadata"] = audit_metadata(item, path, state["audit"])
     return (f'ID: {item.get("id", index + 1)}\n\n{item.get("text", "")}',
             json.dumps(item.get("metadata", {}), ensure_ascii=False, indent=4))
 
 
 class Preview:
-    def __init__(self, name, visible=True):
+    def __init__(self, name, visible=True, audit=False):
         self.name = name
         self.state = gr.State(None)
-        with gr.Accordion("数据预览 · 至多 100 行", open=False, visible=visible,
+        with gr.Accordion("被清洗内容 · 至多 100 行" if audit else "数据预览 · 至多 100 行", open=False, visible=visible,
                           elem_id=f"{name}-preview") as self.section:
             gr.Markdown(HINT)
             self.table = gr.Dataframe(
-                value=[], headers=["ID", "正文", "元数据"], datatype=["str"] * 3,
+                value=[], headers=["ID", "正文", "清洗原因", "元数据"] if audit else ["ID", "正文", "元数据"], datatype=["str"] * (4 if audit else 3),
                 interactive=False, wrap=True, max_height=320, max_chars=160,
-                column_widths=["100px", "65%", "150px"], elem_classes="preview-table")
+                column_widths=["100px", "45%", "180px", "150px"] if audit else ["100px", "65%", "150px"], elem_classes="preview-table")
             self.status = gr.Markdown("")
             self.more = gr.Button("… 加载下 20 行", size="sm", visible=False,
                                   elem_id=f"{name}-preview-more")

@@ -1,5 +1,9 @@
 # 数据清洗 (Data Cleaning)
 
+WebUI 的「结果与分析」提供「清洗详情」：按语言过滤、质量过滤、MinHash 去重查看被移除的记录。列表展示中文原因，点击记录可查看完整原文和 metadata 中的 `filter_reason`。预览每页 20 条、最多 100 条，切换阶段后重新展开加载。即使最终输出为空也可查看清洗详情；采样未选中的记录不包含在内。
+
+新任务将语言过滤原因（`other_language` / `low_language_score`）及去重原因（`minhash_duplicate`）保存到排除文件的 metadata。旧记录缺少原因时，预览根据排除目录补充，并通过 `filter_reason_source` 标注推断来源，不改写原文件；旧语言排除目录无法区分非目标语言和低置信度，界面会明确说明。预览中的 `filter_reason_description` 为中文解释，`cleaning_stage` 为清洗阶段。串行过滤只记录首个未通过的规则。
+
 完整的文本数据清洗流水线，包含语言过滤、质量过滤和 MinHash 模糊去重三个阶段。每个阶段的输出作为下一个阶段的输入，被过滤的文档会保存到 `removed/` 子目录供审计。
 
 ## 选择保留语言

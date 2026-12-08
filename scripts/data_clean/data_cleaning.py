@@ -40,6 +40,21 @@ def output_adapter(self, document: Document) -> dict:
     return data
 
 
+def duplicate_output_adapter(self, document: Document) -> dict:
+    data = output_adapter(self, document)
+    data.setdefault("metadata", {})["filter_reason"] = "minhash_duplicate"
+    return data
+
+
+class AuditedLanguageFilter(LanguageFilter):
+    def filter(self, doc):
+        keep = super().filter(doc)
+        if keep:
+            return True
+        reason = "other_language" if doc.metadata["language"] not in self.languages else "low_language_score"
+        return False, reason
+
+
 def processed_input_adapter(self, data: dict, path: str, id_in_file: int | str):
     # Adapts processed output-format data back to the internal format
     return {
@@ -107,7 +122,7 @@ def main():
                 adapter=raw_input_adapter,
                 limit=args.limit,
             ),
-            LanguageFilter(
+            AuditedLanguageFilter(
                 languages=args.languages,
                 exclusion_writer=JsonlWriter(
                     os.path.join(LANGUAGE_FILTER_REMOVE_PATH, "1_other_languages"),
@@ -283,7 +298,7 @@ def main():
                     input_folder=MINHASH_REMOVE_IDS_PATH,
                     exclusion_writer=JsonlWriter(
                         os.path.join(MINHASH_RESULT_PATH, "removed"),
-                        adapter=output_adapter,
+                        adapter=duplicate_output_adapter,
                         compression=None
                     )
                 ),

@@ -183,3 +183,74 @@ def test_create_task_uses_visible_dataset(task):
     _, tid, mode = create(dataset.name, "dataset")
     assert mode == "task"
     assert tm.Task(tid).count_input_rows() == 1
+
+
+def test_cleaning_audit_reads_exclusions_and_preserves_metadata(task):
+    import json
+    from cleaning_audit import exclusion_source
+    from preview import new_preview, load_page, read_detail
+
+    root = Path(task.work_dir) / "data_clean"
+    paths = {
+        "language": root / "1_language_filter/removed/1_other_languages/00000.jsonl",
+        "quality": root / "2_quality_filter/en/removed/2_gopher_quality_filter/gopher_short_doc/00000.jsonl",
+        "dedup": root / "3_minhash_deduplication/en/4_result/removed/00000.jsonl",
+    }
+    for stage, path in paths.items():
+        path.parent.mkdir(parents=True)
+        metadata = {"language": "en", "language_score": 0.5, "nested": {"key": "值"}}
+        if stage == "quality":
+            metadata["filter_reason"] = "gopher_short_doc"
+        row = {"id": stage, "text": "原始正文" * 100, "metadata": metadata}
+        path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        original = path.read_bytes()
+        state = load_page(new_preview(exclusion_source(task.work_dir, stage)))
+        assert len(state["rows"]) == 1
+        assert len(state["rows"][0]) == 4
+        text, detail = read_detail(state, 0)
+        details = json.loads(detail)
+        assert row["text"] in text
+        assert details["nested"] == metadata["nested"]
+        assert details["filter_reason"]
+        assert details["filter_reason_description"] == state["rows"][0][2]
+        assert ("filter_reason_source" in details) == (stage != "quality")
+        assert path.read_bytes() == original
+    assert load_page(new_preview(exclusion_source(task.work_dir, "dedup")))["rows"][0][2] == "MinHash 判定为重复文档"
+    # Passing records and sampled-out records must never appear in the audit.
+    other = root / "final/output.jsonl"
+    other.parent.mkdir()
+    other.write_text('{"text":"kept"}\n', encoding="utf-8")
+    assert len(exclusion_source(task.work_dir, "language")["files"]) == 1
+
+
+def test_cleaning_audit_empty_output_and_stage_reset(task):
+    task.save_config({"steps": ["data_clean"]})
+    task.set_status("completed")
+    ui = webapp.build_app()
+    render = next(fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "render")
+    values = render.fn("", task.task_id, "task", {})
+    assert len(values) == len(render.outputs)
+    audit = next(i for i, component in enumerate(render.outputs)
+                 if getattr(component, "elem_id", None) == "audit-preview")
+    assert values[audit]["open"] is False
+    # Even when the final output is empty, exclusions remain accessible.
+    assert values[audit - 2]["visible"] is True
+    assert values[audit - 1]["value"] == "language"
+
+
+def test_new_exclusions_have_persisted_reasons():
+    from datatrove.data import Document
+    from scripts.data_clean.data_cleaning import AuditedLanguageFilter, duplicate_output_adapter
+    from types import SimpleNamespace
+
+    language_filter = object.__new__(AuditedLanguageFilter)
+    language_filter.languages = ["en"]
+    language_filter.language_threshold = 0.65
+    language_filter.backend = "ft176"
+    language_filter.label_only = False
+    language_filter.keep_top_pairs_threshold = -1
+    for lang, score, reason in [("zh", 0.9, "other_language"), ("en", 0.5, "low_language_score")]:
+        language_filter.model = SimpleNamespace(predict=lambda doc: ((lang, score), {"en": score if lang == "en" else 0.0}))
+        assert language_filter.filter(Document(text="text", id="1")) == (False, reason)
+    doc = Document(text="duplicate", id="2", metadata={"custom": 42})
+    assert duplicate_output_adapter(None, doc)["metadata"] == {"custom": 42, "filter_reason": "minhash_duplicate"}

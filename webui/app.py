@@ -9,6 +9,7 @@ import gradio as gr
 
 from styles import CUSTOM_CSS
 from preview import Preview, SCROLL_JS
+from cleaning_audit import exclusion_source
 from handlers import (
     config_values, dataset_choices, task_choices, next_dataset_name,
     status_html, result_view, make_config, plot_scores,
@@ -134,6 +135,12 @@ def build_app():
                                                        interactive=False, label="处理统计", visible=False,
                                                        elem_classes="stats-table")
                             result_preview = Preview("result", visible=False)
+                            with gr.Group(visible=False) as audit_section:
+                                gr.Markdown("### 清洗详情\n按阶段查看被移除的原文及过滤原因。每条记录显示首个未通过的规则；采样未选中的记录不计入清洗。旧记录缺少原因时从存储目录推断，并在元数据中标注来源。")
+                                audit_stage = gr.Radio(
+                                    choices=[("语言过滤", "language"), ("质量过滤", "quality"), ("MinHash 去重", "dedup")],
+                                    value="language", label="清洗阶段")
+                                audit_preview = Preview("audit", audit=True)
                             with gr.Accordion("分数分布", open=False, visible=False) as score_section:
                                 score_type = gr.Dropdown(
                                     [("FCD", "fcd"), ("GC · 词性熵", "gc:pos_ent"),
@@ -181,6 +188,7 @@ def build_app():
         ] + config_inputs
         view_outputs += [dataset_preview.section] + dataset_preview.outputs
         view_outputs += [result_preview.section] + result_preview.outputs
+        view_outputs += [audit_section, audit_stage, audit_preview.section] + audit_preview.outputs
 
         def render(ds, tid, mode, task_drafts):
             task = Task(tid) if tid else None
@@ -215,7 +223,7 @@ def build_app():
                 gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
                 config_hint(values), gr.update(visible=scored), gr.update(interactive=not busy), score_options(task),
                 gr.update(value=False, visible=bool(task) and state.get("status") != "created" and not busy),
-            ] + [dict(control, value=value) for value, control in zip(values, controls)] + dataset_preview.reset() + result_preview.reset(bool(output))
+            ] + [dict(control, value=value) for value, control in zip(values, controls)] + dataset_preview.reset() + result_preview.reset(bool(output)) + [gr.update(visible=done and "data_clean" in task.load_config().get("steps", []) if task else False), gr.update(value="language")] + audit_preview.reset()
 
         def show_view(event):
             event = event.success(render, selection + [drafts], view_outputs,
@@ -372,11 +380,12 @@ def build_app():
                 gr.update(interactive=not busy), score_options(task) if state != previous else gr.skip(),
                 gr.update(value=False, visible=state.get("status") != "created" and not busy)
                 if state != previous else gr.skip(),
-            ) + tuple(config_controls(values, busy))
+            ) + tuple(config_controls(values, busy)) + (gr.update(visible=done and "data_clean" in task.load_config().get("steps", [])),) + tuple(audit_preview.reset() if state != previous else [gr.skip()] * (1 + len(audit_preview.outputs)))
 
         poll_outputs = [task_status, logs, tasks, result_summary, result_stats, result_preview.section,
                         start, resume, stop, download, save, last_status, task_tabs, datasets,
                         config_feedback, score_section, delete_job, score_type, rerun_ack] + config_inputs
+        poll_outputs += [audit_section, audit_preview.section] + audit_preview.outputs
         timer.tick(poll, [current_task, last_status, drafts], poll_outputs,
                    show_progress="hidden", concurrency_id="view-state")
         refresh_task.click(lambda tid, previous, saved: poll(tid, previous, saved, force=True),
@@ -388,6 +397,12 @@ def build_app():
         result_preview.bind(
             lambda ds, tid, mode: Task(tid).output_dir
             if tid and mode == "task" and Task(tid).get_status().get("status") == "completed" else None, selection)
+        audit_preview.bind(
+            lambda tid, stage: exclusion_source(Task(tid).work_dir, stage)
+            if tid and Task(tid).get_status().get("status") == "completed" else None,
+            [current_task, audit_stage])
+        audit_stage.input(lambda: audit_preview.reset(), outputs=[audit_preview.section] + audit_preview.outputs,
+                          show_progress="hidden", concurrency_id="view-state")
         app.load(fn=None, js=SCROLL_JS)
 
         def download_result(tid):
