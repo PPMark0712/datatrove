@@ -2,6 +2,18 @@
 
 CUSTOM_CSS = """
 :root { color-scheme: light; }
+.workflow { display: flex; gap: 12px; flex-wrap: wrap; padding: 0 !important; margin: 24px 0 0 !important; counter-reset: step; }
+.workflow li { list-style: none; margin: 0 !important; font-size: 14px; color: #334155; }
+.workflow li::before { counter-increment: step; content: counter(step); display: inline-grid; place-items: center; width: 24px; height: 24px; margin-right: 6px; background: #eef2ff; color: #4338ca; border-radius: 50%; font-weight: 600; }
+#cleaning-audit { padding: 16px; border: 1px solid #e2e8f0; border-radius: 12px; gap: 10px; }
+#cleaning-audit h3 { margin: 0 0 6px; font-size: 16px; }
+#cleaning-audit p { color: var(--body-text-color-subdued); font-size: 13px; }
+.result-metrics > div:last-child { background: #eef2ff; }
+.result-metrics > div:last-child dd, .result-metrics > div:last-child dt { color: #4338ca; }
+.dark #sidebar, .dark #main-panel, .dark .task-tabs, .dark .empty-state, .dark .app-header { background: var(--background-fill-primary); }
+.dark .app-header strong, .dark .workflow li, .dark .sidebar-label, .dark .empty-state p, .dark .muted { color: #c7d2fe; }
+.dark .item-list label:has(input:checked), .dark .item-list label:hover, .dark .config-feedback, .dark .preview-table .virtual-row:nth-child(even) .body-cell { background: #273451 !important; }
+.dark .item-list label, .dark .config-feedback p { color: #e2e8f0; }
 body { margin: 0; }
 .gradio-container { max-width: 100% !important; padding: 0 !important; }
 .gradio-container > .main { padding: 0 !important; }
@@ -45,7 +57,7 @@ footer { display: none !important; }
     flex: 0 1 auto !important; scrollbar-gutter: stable;
 }
 .item-list { border: 0 !important; padding: 0 !important; background: transparent !important; }
-.item-list .wrap { display: flex !important; flex-direction: column; gap: 6px !important; }
+.item-list .wrap { display: flex !important; flex-direction: column; gap: 6px !important; background: transparent !important; box-shadow: none !important; }
 .item-list label {
     width: 100%; box-sizing: border-box; margin: 0 !important;
     padding: 8px 10px !important; border-radius: 6px !important;

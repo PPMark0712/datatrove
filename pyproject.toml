@@ -48,6 +48,7 @@ webui = [
 # CPU environment for the desktop/server workbench, including cleaning.
 workbench = [
   "datatrove[webui,cli]",
+  "fsspec[http]>=2023.12.2",
   "fasttext-numpy2-wheel; sys_platform != 'win32'",
   "fasteners",
   "ftfy",

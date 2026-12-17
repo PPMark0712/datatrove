@@ -52,8 +52,17 @@ def load_page(state):
         item = json.loads(line)
         if state.get("audit"):
             item["metadata"] = audit_metadata(item, location[0], state["audit"])
-        values = [str(item.get("id", len(state["rows"]) + 1)), str(item.get("text", "")),
-                  json.dumps(item.get("metadata", {}), ensure_ascii=False)]
+        metadata = item.get("metadata", {})
+        summary = json.dumps(metadata, ensure_ascii=False)
+        if isinstance(metadata, dict):
+            score = metadata.get("fcd_score")
+            if isinstance(score, (int, float)):
+                summary = f"FCD {score:.4f} · {summary}"
+            elif "normalized_gc" in metadata:
+                summary = "GC " + json.dumps(metadata["normalized_gc"], ensure_ascii=False)
+            elif "language" in metadata:
+                summary = f'{metadata["language"]} · {summary}'
+        values = [str(item.get("id", len(state["rows"]) + 1)), str(item.get("text", "")), summary]
         if state.get("audit"):
             values.insert(2, item["metadata"]["filter_reason_description"])
         state["rows"].append([v[:160] + "…" if len(v) > 160 else v for v in values])

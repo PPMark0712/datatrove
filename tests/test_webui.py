@@ -224,8 +224,9 @@ def test_cleaning_audit_reads_exclusions_and_preserves_metadata(task):
 
 
 def test_cleaning_audit_empty_output_and_stage_reset(task):
-    task.save_config({"steps": ["data_clean"]})
+    task.save_config({"steps": ["data_clean", "fcd"]})
     task.set_status("completed")
+    assert not handlers.has_scores(handlers.result_view(task)[1])
     ui = webapp.build_app()
     render = next(fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "render")
     values = render.fn("", task.task_id, "task", {})
@@ -236,6 +237,9 @@ def test_cleaning_audit_empty_output_and_stage_reset(task):
     # Even when the final output is empty, exclusions remain accessible.
     assert values[audit - 2]["visible"] is True
     assert values[audit - 1]["value"] == "language"
+    switch = next(fn.fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "switch_audit_stage")
+    page = switch(task.task_id, "quality")
+    assert page[0]["open"] and not page[1]["rows"]
 
 
 def test_new_exclusions_have_persisted_reasons():
@@ -254,3 +258,60 @@ def test_new_exclusions_have_persisted_reasons():
         assert language_filter.filter(Document(text="text", id="1")) == (False, reason)
     doc = Document(text="duplicate", id="2", metadata={"custom": 42})
     assert duplicate_output_adapter(None, doc)["metadata"] == {"custom": 42, "filter_reason": "minhash_duplicate"}
+
+def test_server_access_and_import_scope(task, tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBUI_HOST", "0.0.0.0")
+    monkeypatch.delenv("WEBUI_AUTH", raising=False)
+    monkeypatch.delenv("WEBUI_IMPORT_ROOT", raising=False)
+    with pytest.raises(ValueError, match="WEBUI_AUTH"):
+        webapp.server_accounts()
+    monkeypatch.setenv("WEBUI_AUTH", "")
+    with pytest.raises(ValueError, match="WEBUI_AUTH"):
+        webapp.server_accounts()
+    monkeypatch.setenv("WEBUI_AUTH", "demo:example")
+    assert webapp.server_accounts() == [("demo", "example")]
+    folder = tmp_path / "imports"
+    folder.mkdir()
+    (folder / "data.jsonl").write_text('{"text":"example"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="授权"):
+        tm.stage_upload(dir_path=folder)
+    monkeypatch.setenv("WEBUI_IMPORT_ROOT", str(folder))
+    with pytest.raises(ValueError, match="授权"):
+        tm.stage_upload(dir_path=tmp_path)
+    name = tm.confirm_upload(tm.stage_upload(dir_path=folder), "corpus[1]")
+    assert tm.list_workspace_datasets()[0]["name"] == name
+    assert tm.create_task_from_workspace(name).count_input_rows() == 1
+
+
+def test_gc_plot_uses_selected_component(task):
+    folder = Path(task.work_dir) / "cdf_gc/1_gc_data/6_normalized_gc"
+    folder.mkdir(parents=True)
+    (folder / "data.jsonl").write_text(
+        '{"score":99,"normalized_gc":{"pos_ent":0.25,"dep_ent":0.75}}\n'
+        '{"gc_score":8,"normalized_gc":null}\n', encoding="utf-8")
+    assert tm.load_scores(task, "gc:pos_ent") == [0.25]
+    assert tm.load_scores(task, "gc:dep_ent") == [0.75]
+    assert tm.load_scores(task, "gc:con_ent") == []
+    task.save_config({"steps": ["cdf_gc"], "gc_params": {"sample_rate": 0.3}})
+    task.set_status("completed")
+    summary, stats, _ = handlers.result_view(task)
+    assert handlers.has_scores(stats)
+    assert "30%" in summary and "token" in summary
+
+
+def test_sample_summary_and_preview(task):
+    from preview import load_page, new_preview, read_detail
+
+    task.save_config({"steps": ["fcd"], "sample": {"method": "hard", "sample_rate": 0.5}})
+    task.set_status("completed")
+    folder = Path(task.work_dir) / "fcd/annotated"
+    folder.mkdir(parents=True)
+    row = '{"text":"example","metadata":{"fcd_score":0.123456}}\n'
+    (folder / "data.jsonl").write_text(row * 10, encoding="utf-8")
+    (Path(task.input_dir) / "data.jsonl").write_text(row * 23, encoding="utf-8")
+    (Path(task.output_dir) / "data.jsonl").write_text(row * 4, encoding="utf-8")
+    summary = handlers.result_view(task)[0]
+    assert all(rate in summary for rate in ("17.4%", "50%", "40.0%"))
+    state = load_page(new_preview(task.output_dir))
+    assert state["rows"][0][-1].startswith("FCD 0.1235")
+    assert "0.123456" in read_detail(state, 0)[1]

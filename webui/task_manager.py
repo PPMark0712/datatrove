@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import shutil
 import glob as glob_module
@@ -375,6 +376,8 @@ def step_calc_fcd(task: Task, config: dict, input_dir: str, workers: int = 8):
                 doc = json.loads(line)
                 if index >= len(scores):
                     raise ValueError(f"FCD 分数数量与输入不一致：{source.name}，无法生成结果")
+                if not math.isfinite(scores[index]):
+                    raise ValueError(f"FCD 分数无效：{source.name} 第 {index + 1} 条")
                 doc.setdefault("metadata", {})["fcd_score"] = scores[index]
                 dest.write(json.dumps(doc, ensure_ascii=False) + "\n")
                 index += 1
@@ -556,7 +559,7 @@ def run_pipeline(task: Task, config: dict, workers: int = 8):
         if not step_merge_output(task, current_input_dir, workers):
             return
 
-        task.set_status("completed", detail="Pipeline finished successfully")
+        task.set_status("completed", detail="处理完成，可预览或导出结果")
     except PipelineStopped:
         task.set_status("stopped", detail="任务已停止，可从已完成阶段继续")
     except Exception as e:
@@ -604,12 +607,11 @@ def load_scores(task: Task, score_type: str = "fcd") -> list:
             for line in fh:
                 try:
                     item = json.loads(line)
-                    score = item.get("normalized_gc", {}).get(score_type.split(":")[-1])
-                    for key in ("score", "fcd_score", "gc_score"):
-                        if key in item and item[key] is not None:
-                            score = item[key]
-                            break
-                    if score is not None:
+                    components = item.get("normalized_gc") if isinstance(item, dict) else None
+                    if not isinstance(components, dict):
+                        continue
+                    score = components.get(score_type.split(":")[-1])
+                    if score is not None and math.isfinite(float(score)):
                         scores.append(float(score))
                 except (json.JSONDecodeError, ValueError, TypeError):
                     continue
@@ -631,7 +633,9 @@ def plot_score_distribution(scores: list, title: str = "Score Distribution"):
         ax.set_yticks([])
         return fig
 
-    scores = np.array(scores)
+    scores = np.asarray(scores, dtype=float)
+    if not np.isfinite(scores).all():
+        raise ValueError("分数中存在无效数值，请检查打分结果")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
 
     counts, edges = np.histogram(scores, bins=100)
@@ -660,12 +664,10 @@ def plot_score_distribution(scores: list, title: str = "Score Distribution"):
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
-    stats_text = f"n={len(scores):,}\nmean={scores.mean():.4f}\nstd={scores.std():.4f}\nmedian={np.median(scores):.4f}"
-    ax1.text(0.97, 0.97, stats_text, transform=ax1.transAxes, fontsize=8,
-             verticalalignment="top", horizontalalignment="right",
-             bbox=dict(boxstyle="round,pad=0.4", facecolor="#f0f0ff", alpha=0.8, edgecolor="#c7d2fe"))
-
-    fig.tight_layout(pad=2.0)
+    stats_text = (f"n = {len(scores):,}       Mean = {scores.mean():.4f}       "
+                  f"Median = {np.median(scores):.4f}       Std = {scores.std():.4f}")
+    fig.text(.5, .965, stats_text, ha="center", va="top", fontsize=11, color="#334155")
+    fig.tight_layout(pad=1.6, rect=(0, 0, 1, .92))
     return fig
 
 
@@ -713,7 +715,7 @@ def stage_upload(files=None, dir_path=None) -> str:
     try:
         if files:
             for f in files:
-                fname = f.name if hasattr(f, "name") else str(f)
+                fname = os.fspath(f) if isinstance(f, (str, os.PathLike)) else f.name
                 if fname.lower().endswith(".zip"):
                     with zipfile.ZipFile(fname) as zf:
                         for member in zf.namelist():
@@ -725,7 +727,14 @@ def stage_upload(files=None, dir_path=None) -> str:
                 else:
                     raise ValueError("只支持 JSONL 文件或包含 JSONL 的 ZIP")
         elif dir_path and os.path.isdir(dir_path):
-            for path in sorted(Path(dir_path).rglob("*.jsonl")):
+            allowed = os.environ.get("WEBUI_IMPORT_ROOT")
+            folder = Path(dir_path).resolve()
+            remote = os.getenv("WEBUI_HOST", "127.0.0.1") not in ("127.0.0.1", "localhost", "::1")
+            if (remote and not allowed) or (allowed and not folder.is_relative_to(Path(allowed).resolve())):
+                raise ValueError("请上传文件，或使用已授权的服务器导入目录")
+            for path in sorted(folder.rglob("*.jsonl")):
+                if not path.resolve().is_relative_to(folder) or path.resolve().is_relative_to(Path(staging).resolve()):
+                    continue
                 shutil.copy2(path, target_path(path.name))
         else:
             raise ValueError("请上传文件，或填写存在的服务器目录")
@@ -795,7 +804,7 @@ def list_workspace_datasets():
         dpath = os.path.join(WORKSPACE_DIR, name)
         if not os.path.isdir(dpath):
             continue
-        files = glob_module.glob(os.path.join(dpath, "*.jsonl"))
+        files = list(Path(dpath).glob("*.jsonl"))
         if not files:
             continue
         datasets.append({"name": name, "n_files": len(files), "path": dpath})
@@ -803,15 +812,14 @@ def list_workspace_datasets():
 
 
 def create_task_from_workspace(dataset_name: str) -> Task:
-    src = os.path.join(WORKSPACE_DIR, validate_dataset_name(dataset_name))
-    if not glob_module.glob(os.path.join(src, "*.jsonl")):
+    src = Path(WORKSPACE_DIR) / validate_dataset_name(dataset_name)
+    files = sorted(src.glob("*.jsonl"))
+    if not files:
         raise ValueError("数据集不存在或没有 JSONL 文件，请重新选择")
     task = Task()
     task.init()
-    src = os.path.join(WORKSPACE_DIR, dataset_name)
-    if os.path.isdir(src):
-        for f in glob_module.glob(os.path.join(src, "*.jsonl")):
-            shutil.copy2(f, os.path.join(task.input_dir, os.path.basename(f)))
+    for path in files:
+        shutil.copy2(path, task.input_dir)
     return task
 
 
