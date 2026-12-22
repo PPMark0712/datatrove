@@ -315,3 +315,100 @@ def test_sample_summary_and_preview(task):
     state = load_page(new_preview(task.output_dir))
     assert state["rows"][0][-1].startswith("FCD 0.1235")
     assert "0.123456" in read_detail(state, 0)[1]
+
+
+def test_rule_defaults_and_form_round_trip(task):
+    from workbench_form import FIELDS, active_stages, config_fields
+
+    old = {"steps": ["data_clean", "fcd"], "languages": ["en"]}
+    task.save_config(old)
+    fields = config_fields(old)
+    assert all(fields[key] for key in tm.CLEAN_RULES)
+    assert handlers.config_values(task) == list(fields.values())
+    assert active_stages(old) == ["language", "quality", "dedup"]
+    assert not fields["sample"]
+
+    fields.update(language_filter=False, languages=[], gopher_quality=False, minhash=False, pii=False)
+    controls = dict(zip(FIELDS, handlers.config_controls(list(fields.values())), strict=True))
+    assert not controls["languages"]["interactive"]
+    assert not controls["language_score"]["interactive"]
+    assert controls["gopher_quality"]["interactive"]
+    config = handlers.make_config(*fields.values())
+    assert config["clean_rules"]["language_match"]  # Remember choices under a disabled parent.
+    assert config_fields(config) == fields
+    assert active_stages(config) == ["quality"]
+    assert "sample" not in config
+    fields.update(quality_filter=False, language_filter=True)
+    with pytest.raises(Exception, match="请选择要保留的语言"):
+        handlers.make_config(*fields.values())
+    fields["language_match"] = False
+    controls = dict(zip(FIELDS, handlers.config_controls(list(fields.values())), strict=True))
+    assert controls["language_score"]["interactive"]
+    assert not controls["gopher_repetition"]["interactive"]
+    assert not controls["fineweb_quality"]["interactive"]
+    assert active_stages(handlers.make_config(*fields.values())) == ["language"]
+
+
+def test_disabled_stages_hidden_in_statistics_and_audit(task):
+    task.save_config({"steps": ["data_clean"], "clean_rules": {"language_filter": False, "minhash": False}})
+    task.set_status("completed")
+    assert handlers.result_view(task)[1] == [["输入", 0], ["质量过滤后", 0], ["最终输出", 0]]
+    ui = webapp.build_app()
+    render = next(fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "render")
+    updates = render.fn("", task.task_id, "task", {})
+    audit = next(update for component, update in zip(render.outputs, updates, strict=True)
+                 if getattr(component, "label", None) == "清洗阶段")
+    assert audit["value"] == "quality"
+    assert audit["choices"] == [("质量过滤", "quality")]
+
+
+def test_gc_score_first_and_legacy_inline_sampling(task, monkeypatch):
+    import workbench_form as form
+
+    fields = form.config_fields({})
+    fields.update(score="cdf_gc", languages=["zh"])
+    monkeypatch.setattr(form, "validate_gpu", lambda _: None)
+    config = handlers.make_config(*fields.values())
+    assert config["gc_params"]["score_only"]
+    task.save_config(config)
+    task.set_status("completed")
+    assert "目标采样率" not in handlers.result_view(task)[0]
+    fields.update(sample=True, sample_rate=0.35)
+    config = handlers.make_config(*fields.values())
+    assert not config["gc_params"]["score_only"]
+    del config["gc_params"]["score_only"]
+    assert form.config_fields(config) == fields
+    task.save_config(config)
+    assert "35%" in handlers.result_view(task)[0]
+
+
+def test_launch_sampling_from_scores_and_reconfigure_without_rescoring(task, monkeypatch):
+    from workbench_form import config_fields
+
+    root = Path(task.work_dir) / "fcd"
+    (root / "annotated").mkdir(parents=True)
+    (root / "fcd_score").mkdir()
+    (root / "fcd_score/00000.json").write_text("[0.1, 0.9]", encoding="utf-8")
+    (root / "annotated/a.jsonl").write_text(
+        '{"text":"a","metadata":{"fcd_score":0.1}}\n{"text":"b","metadata":{"fcd_score":0.9}}\n', encoding="utf-8")
+    task.save_config({"steps": ["fcd"]})
+    task.set_status("completed")
+    launches = []
+    monkeypatch.setattr(webapp, "run_pipeline_async", lambda *args: launches.append(args))
+    ui = webapp.build_app()
+    callbacks = {fn.fn.__name__: fn.fn for fn in ui.fns.values() if fn.fn}
+    _, child_id, mode = callbacks["launch_sample"](task.task_id, "hard", 0.5)
+    child, config, _ = launches[0]
+    assert mode == "task" and child_id == child.task_id != task.task_id
+    assert config["steps"] == ["sample"] and config["source_task"] == task.task_id
+    assert task.load_config() == {"steps": ["fcd"]}
+    fields = config_fields(config)
+    fields.update(method="random", sample_rate=0.25)
+    child.set_status("completed")
+    callbacks["start_task"](child_id, True, *fields.values())
+    rerun = launches[1][1]
+    assert rerun["steps"] == ["sample"]
+    assert rerun["sample"] == tm.sampling_params("fcd", "random", 0.25)
+    drafts = {child_id: list(fields.values()), task.task_id: handlers.config_values(task)}
+    remaining = callbacks["remove_task"](child_id, "", drafts)[-1]
+    assert list(remaining) == [task.task_id]

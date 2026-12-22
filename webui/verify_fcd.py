@@ -1,4 +1,4 @@
-"""Run real FCD and Hard sampling in an isolated workspace and check UI data."""
+"""Compare one-click and staged FCD / Hard sampling in an isolated workspace."""
 
 import argparse
 import json
@@ -19,6 +19,18 @@ def records(folder):
             for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def run_task(task, options):
+    thread = tm.run_pipeline_async(task, options, workers=1)
+    thread.join(timeout=300)
+    if thread.is_alive():
+        task.stop()
+        thread.join(15)
+        raise RuntimeError("FCD verification timed out")
+    if task.get_status()["status"] != "completed":
+        raise RuntimeError(f"{task.get_status()}\n{task.get_log()}")
+    print(f"Completed {task.task_id}: {task.get_display_name()}", flush=True)
+
+
 def verify(root, source):
     root = Path(root).resolve()
     tm.TASKS_DIR, tm.WORKSPACE_DIR = str(root / "tasks"), str(root / "workspace")
@@ -35,16 +47,8 @@ def verify(root, source):
                               "method": "hard", "sample_rate": 0.5, "unit": "doc", "score_source": "fcd"}})):
         task = tm.create_task_from_workspace(dataset.name)
         task.set_display_name(name)
-        thread = tm.run_pipeline_async(task, options, workers=1)
-        thread.join(timeout=300)
-        if thread.is_alive():
-            task.stop()
-            thread.join(15)
-            raise RuntimeError("FCD verification timed out")
-        if task.get_status()["status"] != "completed":
-            raise RuntimeError(f"{task.get_status()}\n{task.get_log()}")
+        run_task(task, options)
         tasks.append(task)
-        print(f"Completed {task.task_id}: {name}", flush=True)
 
     full, sampled = tasks
     scores = tm.load_scores(full)
@@ -57,11 +61,19 @@ def verify(root, source):
     kept = records(sampled.output_dir)
     top = set(sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:len(scores) // 2])
     expected_kept = [row for i, row in enumerate(output) if i in top]
-    assert [(row["id"], row["text"], row["metadata"]["fcd_score"]) for row in kept] == [
-        (row["id"], row["text"], row["metadata"]["fcd_score"]) for row in expected_kept]
-    for row, original_row in zip(kept, expected_kept):
-        assert all(row["metadata"].get(key) == value for key, value in original_row["metadata"].items())
-    for task, expected in ((full, output), (sampled, kept)):
+    staged = tm.create_sampling_task(full, "hard", 0.5)
+    run_task(staged, staged.load_config())
+    assert "hard_sample.py" in staged.get_log() and "calc_fcd.py" not in staged.get_log()
+    assert tm.load_scores(staged) == scores
+    assert records(full.output_dir) == output and full.load_config() == config
+    staged_kept = records(staged.output_dir)
+    for sampled_rows in (kept, staged_kept):
+        # Each reader can add its own source file path. All original fields must agree.
+        for row, original_row in zip(sampled_rows, expected_kept, strict=True):
+            assert (row["id"], row["text"]) == (original_row["id"], original_row["text"])
+            assert all(row["metadata"].get(key) == value for key, value in original_row["metadata"].items())
+
+    for task, expected in ((full, output), (sampled, kept), (staged, staged_kept)):
         summary, stats, count = result_view(task)
         assert stats == [["输入", len(original)], ["FCD 打分后（采样前）", len(original)], ["最终输出", len(expected)]]
         assert count == len(expected)
@@ -86,11 +98,11 @@ def verify(root, source):
     figure.savefig(root / "fcd_distribution.png")
     import matplotlib.pyplot as plt
     plt.close(figure)
-    report = {"full_task": full.task_id, "sampled_task": sampled.task_id,
+    report = {"full_task": full.task_id, "sampled_task": sampled.task_id, "staged_task": staged.task_id,
               "input": len(original), "scored": len(scores), "sampled": len(kept),
               "mean": float(np.mean(scores)), "std": float(np.std(scores)),
               "median": float(np.median(scores)), "minimum": min(scores), "maximum": max(scores),
-              "checks": ["score alignment", "repeatability", "Hard top half", "UI statistics",
+              "checks": ["score alignment", "repeatability", "Hard top half", "staged sampling", "UI statistics",
                          "preview metadata", "ZIP contents", "100-bin PDF/CDF"]}
     (root / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))

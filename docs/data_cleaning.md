@@ -1,10 +1,30 @@
 # 数据清洗 (Data Cleaning)
 
+在「配置与运行」里，语言过滤、质量筛选、MinHash 去重和隐私脱敏可以分别启停。语言和质量各有一个总开关，关闭后跳过全部子规则。只关掉部分子规则时，其余规则仍按原顺序执行。新任务默认启用所有规则，旧任务缺少开关配置时沿用这一默认值。
+
+## 规则与命令行开关
+
+| 规则 | 作用 | 命令行关闭参数 |
+|---|---|---|
+| 语言过滤 | 使用 fastText 识别语言并执行所选检查 | `--no-language-filter` |
+| 目标语言 | 只保留预测语言在目标列表中的文档 | `--no-language-match` |
+| 语言置信度 | 保留最高预测概率至少为 0.65 的文档 | `--no-language-score` |
+| 质量筛选 | 依次执行开启的 Gopher 和 FineWeb 规则 | `--no-quality-filter` |
+| Gopher 重复检测 | 识别同一篇文档中重复的段落、行与词组 | `--no-gopher-repetition` |
+| Gopher 文本质量 | 检查词数、平均词长、停用词和异常符号 | `--no-gopher-quality` |
+| FineWeb 版式质量 | 检查行末标点、短行、重复行和换行比例 | `--no-fineweb-quality` |
+| MinHash 去重 | 在多篇文档间识别近似副本，每组保留一篇 | `--no-minhash` |
+| 隐私脱敏 | 替换正文里的邮箱和公网 IPv4 地址 | `--no-pii` |
+
+处理短文本时，可以先关闭 Gopher 文本质量和 FineWeb 版式质量，避免词数下限和短行规则剔除有效样本。若只想脱敏，关闭语言、质量和 MinHash 三项即可。
+
+## 查看清洗结果
+
 WebUI 的「结果与分析」提供「清洗详情」，按语言过滤、质量过滤、MinHash 去重查看被移除的记录。列表展示中文原因，点击记录可查看完整原文和 metadata 中的 `filter_reason`。预览每页 20 条、最多 100 条，切换阶段自动加载并清空上条详情。即使最终输出为空也可查看清洗详情。采样未选中的记录不包含在内。
 
 新任务将语言过滤原因（`other_language` / `low_language_score`）及去重原因（`minhash_duplicate`）保存到排除文件的 metadata。旧记录缺少原因时，预览根据排除目录补充，并通过 `filter_reason_source` 标注推断来源，不改写原文件；旧语言排除目录无法区分非目标语言和低置信度，界面会明确说明。预览中的 `filter_reason_description` 为中文解释，`cleaning_stage` 为清洗阶段。串行过滤只记录首个未通过的规则。
 
-完整的文本数据清洗流水线，包含语言过滤、质量过滤和 MinHash 模糊去重三个阶段。每个阶段的输出作为下一个阶段的输入，被过滤的文档会保存到 `removed/` 子目录供审计。
+各阶段的排除文件保存在相应的 `removed/` 子目录。隐私脱敏只作用于最终输出的正文，原始数据、排除记录和元数据可能仍含敏感信息。
 
 ## 选择保留语言
 
@@ -14,7 +34,7 @@ WebUI 的「结果与分析」提供「清洗详情」，按语言过滤、质�
 | 英文语料 | `--languages en` | 将 `3_minhash_deduplication/en/4_result/output/` 作为 [FCD](fcd.md) 的输入 |
 | 混合语料 | `--languages zh en` | 保留两种语言，分别执行质量过滤和去重 |
 
-在工作台启用「数据清洗」并勾选保留语言即可。WebUI 默认中英文都保留，独立命令行脚本默认仅保留中文。输入为含 `text` 字段的 JSONL；首次运行需要语言识别模型，离线部署应提前准备。Windows 的 fastText 安装方法见[环境说明](../webui/README.md)。
+输入为含 `text` 字段的 JSONL。WebUI 默认保留中文和英文，独立命令行脚本默认仅保留中文。启用任一语言检查时需要 fastText 模型，离线部署应提前准备。Windows 的 fastText 安装方法见[环境说明](../webui/README.md)。关闭目标语言限制后，使用 FCD 或 CDF-GC 评分前请自行确认输入语种。
 
 ## 整体流程
 
@@ -37,26 +57,26 @@ WebUI 的「结果与分析」提供「清洗详情」，按语言过滤、质�
   ├── Stage 1: 计算 MinHash 签名
   ├── Stage 2: 桶内匹配重复文档对
   ├── Stage 3: Union-Find 聚类
-  └── Stage 4: 过滤重复文档 + Token 计数 + PII 脱敏
+  └── Stage 4: 过滤重复文档
   │
   ▼
-最终输出
+最终输出（可独立启用 PII 脱敏）
 ```
 
 ## 阶段 1：语言过滤
 
-使用 fastText（`ft176` 后端）检测文档语言，仅保留目标语言的文档。
+使用 fastText（`ft176` 后端）最高分的语言作为预测结果。只开启目标语言时，低置信度的目标语种也可通过。只开启置信度检查时，所有达到阈值的语种都可通过。
 
 | 参数 | 说明 |
 |------|------|
-| 目标语言 | 默认 `zh`，可指定多个（如 `zh,en`） |
+| 目标语言 | 默认 `zh`，可指定多个（如 `--languages zh en`） |
 | 置信度阈值 | 0.65，低于此值的文档被移除 |
 
-输出按语言分子目录存储。
+关闭语言总开关或同时关闭两个子规则时，脚本跳过 fastText，保留输入的语言标注。此时若启用了质量筛选或 MinHash，脚本先按已有的 `zh` 或 `en` 标注选择分词器。其余文档含汉字时按中文分词，其他文本进入 `und` 分组。分组只用于后续处理，不会写回语言标注。非中英文分组使用通用分词器，跳过 Gopher 的英文停用词要求。
 
 ## 阶段 2：质量过滤
 
-三个过滤器串行执行，任一不通过即被移除：
+已开启的过滤器串行执行，文档未通过其中任一规则时即被移除。
 
 ### GopherRepetitionFilter
 
@@ -114,9 +134,9 @@ WebUI 的「结果与分析」提供「清洗详情」，按语言过滤、质�
 1. **签名计算**：文本预处理（小写化、去标点、空白规范化）→ 生成 5-gram shingles → SHA1 哈希 → MinHash 签名
 2. **桶匹配**：在每个桶内查找签名完全相同的文档对，14 个桶独立并行处理
 3. **聚类**：Union-Find 算法将重复对聚合为簇，每簇仅保留一篇文档
-4. **过滤输出**：根据聚类结果移除重复文档，同时进行：
-   - Token 计数（提供 `--tokenizer_path` 时启用）
-   - PII 脱敏（邮件地址、公网 IP 替换为虚拟值）
+4. 根据聚类结果移除重复文档。
+
+Token 计数（提供 `--tokenizer_path` 时启用）和隐私脱敏都可在关闭 MinHash 时独立运行。
 
 ## 使用
 
@@ -127,6 +147,18 @@ python scripts/data_clean/data_cleaning.py \
     --languages zh en \
     --tasks 64 --workers 32
 ```
+
+只执行脱敏时，可以运行以下命令。
+
+```bash
+python scripts/data_clean/data_cleaning.py \
+    --input_path /path/to/data \
+    --output_path /path/to/masked \
+    --no-language-filter --no-quality-filter --no-minhash \
+    --tasks 1 --workers 1
+```
+
+命令行修改规则后请使用新的输出目录，避免复用上次运行的中间结果。相同配置可以沿用原目录继续执行。
 
 ## 参数说明
 
@@ -140,13 +172,18 @@ python scripts/data_clean/data_cleaning.py \
 
 ## 输出目录结构
 
+最终结果始终写入 `3_minhash_deduplication/*/4_result/output/`，即使关闭 MinHash 也沿用该路径。只做脱敏或全部关闭时，分组名为 `all`。以下目录仅在对应步骤运行并产生数据时出现。
+
 ```
 output_path/
 ├── 1_language_filter/
-│   └── output/{language}/          # 按语言分目录
+│   ├── output/{language}/         # 预测语言
+│   └── removed/                   # 语言或置信度未达标
+├── tokenizer_groups/              # 跳过语言过滤并且下游需要分词时使用
+│   └── output/{language}/
 ├── 2_quality_filter/
 │   └── {language}/
-│       ├── output/                 # 通过质量过滤的文档
+│       ├── output/                # 通过质量过滤的文档
 │       └── removed/               # 被过滤的文档（附 filter_reason）
 ├── 3_minhash_deduplication/
 │   └── {language}/
@@ -154,6 +191,7 @@ output_path/
 │       ├── 2_buckets/             # 桶匹配结果
 │       ├── 3_remove_ids/          # 待移除的重复记录 ID
 │       └── 4_result/
-│           └── output/            # 最终去重结果
+│           ├── output/            # 最终清洗结果
+│           └── removed/           # 重复文档
 └── logs/
 ```

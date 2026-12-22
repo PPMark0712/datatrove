@@ -58,6 +58,8 @@ def load_page(state):
             score = metadata.get("fcd_score")
             if isinstance(score, (int, float)):
                 summary = f"FCD {score:.4f} · {summary}"
+            elif isinstance(metadata.get("gc_score"), (int, float)):
+                summary = f'GC {metadata["gc_score"]:.4f} · {summary}'
             elif "normalized_gc" in metadata:
                 summary = "GC " + json.dumps(metadata["normalized_gc"], ensure_ascii=False)
             elif "language" in metadata:

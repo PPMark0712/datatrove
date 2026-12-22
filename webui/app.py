@@ -8,15 +8,19 @@ from pathlib import Path
 import gradio as gr
 
 from styles import CUSTOM_CSS
+from presentation import DATA, TASKS, brand, distribution_art, statistics_table, welcome
+from workbench_form import (
+    WorkbenchForm, active_stages, rate_label, sample_description, sampling_controls, score_kind,
+)
 from preview import Preview, SCROLL_JS, new_preview
-from cleaning_audit import exclusion_source
+from cleaning_audit import STAGES, exclusion_source
 from handlers import (
     config_values, dataset_choices, task_choices, next_dataset_name,
-    status_html, result_view, has_scores, make_config, plot_scores,
-    config_controls, config_hint,
+    status_html, result_view, scored_rows, make_config, plot_scores,
 )
 from task_manager import (
-    Task, WORKSPACE_DIR, stage_upload, confirm_upload, cancel_upload,
+    RUN_LOCK, Task, WORKSPACE_DIR, stage_upload, confirm_upload, cancel_upload,
+    create_sampling_task, sampling_source,
     create_task_from_workspace, run_pipeline_async, rename_dataset,
     save_output_as_dataset, delete_task, list_tasks, validate_dataset_name,
 )
@@ -47,24 +51,23 @@ def server_accounts():
 
 
 def build_app():
-    with gr.Blocks(title=APP_TITLE) as app:
+    with gr.Blocks(title=APP_TITLE, fill_width=True) as app:
         current_dataset = gr.State("")
         current_task = gr.State("")
         current_mode = gr.State("idle")
         last_status = gr.State(None)
         drafts = gr.State({})
-        gr.HTML(f'<header class="app-header"><strong>{APP_TITLE}</strong>'
-                '<small>数据清洗 · 难度评估 · 智能采样</small></header>', elem_id="brand")
+        gr.HTML(brand(APP_TITLE), elem_id="brand")
         with gr.Row(elem_id="workspace", equal_height=False):
             with gr.Column(scale=0, min_width=270, elem_id="sidebar"):
                 with gr.Column(elem_classes="sidebar-section"):
-                    gr.HTML('<div class="sidebar-label">数据集</div>', elem_classes="section-heading")
+                    gr.HTML(f'<div class="sidebar-label">{DATA}数据集</div>', elem_classes="section-heading")
                     with gr.Column(elem_classes="sidebar-scroll"):
                         datasets = gr.Radio(choices=dataset_choices(), label="数据集", show_label=False,
                                             elem_classes="item-list", interactive=True)
-                    add_dataset = gr.Button("+ 添加数据集", elem_classes="add-button", elem_id="add-dataset")
+                    add_dataset = gr.Button("＋ 添加数据集", elem_classes="add-button", elem_id="add-dataset")
                 with gr.Column(elem_classes="sidebar-section"):
-                    gr.HTML('<div class="sidebar-label">任务</div>', elem_classes="section-heading")
+                    gr.HTML(f'<div class="sidebar-label">{TASKS}任务</div>', elem_classes="section-heading")
                     with gr.Column(elem_classes="sidebar-scroll"):
                         tasks = gr.Radio(choices=task_choices(), label="任务", show_label=False,
                                          elem_classes="item-list", interactive=True)
@@ -72,10 +75,12 @@ def build_app():
 
             with gr.Column(scale=1, elem_id="main-panel"):
                 with gr.Column(visible=True, elem_classes="idle-panel") as idle_panel:
-                    gr.HTML('<div class="empty-state"><h2>数据工作台</h2>'
-                            '<p>从左侧添加 JSONL 或 ZIP 数据集，或选择已有任务继续查看。</p>'
-                            '<ol class="workflow"><li>导入与预览</li><li>清洗与去重</li><li>评分与采样</li><li>分析与导出</li></ol></div>')
-                with gr.Column(visible=False) as dataset_panel:
+                    with gr.Column(elem_id="welcome"):
+                        gr.HTML('<h2>数据工作台</h2><p>导入训练语料，或从左侧选择已有任务继续分析。</p>')
+                        welcome_add = gr.Button("添加数据集", variant="primary", elem_id="welcome-add")
+                        gr.HTML(distribution_art(), elem_id="illustration")
+                    gr.HTML(welcome())
+                with gr.Column(visible=False, elem_id="dataset-panel") as dataset_panel:
                     dataset_header = gr.HTML()
                     with gr.Row(elem_classes="name-actions"):
                         dataset_new_name = gr.Textbox(label="数据集名称", scale=5, max_lines=1)
@@ -83,57 +88,22 @@ def build_app():
                     create_task = gr.Button("使用此数据集新建任务", variant="primary")
                     dataset_preview = Preview("dataset")
                 with gr.Column(visible=False) as task_panel:
-                    task_status = gr.HTML()
-                    with gr.Accordion("任务管理", open=False):
-                        with gr.Row(elem_classes="name-actions"):
-                            task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
-                            rename_job = gr.Button("重命名", scale=1)
-                            delete_job = gr.Button("删除任务", variant="stop", scale=1)
-                        with gr.Group(visible=False) as delete_dialog:
-                            gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
-                            with gr.Row():
-                                confirm_delete = gr.Button("确认删除", variant="stop")
-                                cancel_delete = gr.Button("取消")
+                    with gr.Row(elem_classes="task-heading"):
+                        task_status = gr.HTML()
+                        refresh_task = gr.Button("刷新状态", size="sm", scale=0, min_width=86)
                     with gr.Tabs(elem_classes="task-tabs") as task_tabs:
                         with gr.Tab("配置与运行", id="config", render_children=True):
-                            task_input_info = gr.Markdown()
-                            with gr.Accordion("数据清洗", open=True):
-                                clean = gr.Checkbox(label="启用数据清洗", value=True)
-                                languages = gr.CheckboxGroup(["zh", "en"], value=["zh", "en"], label="保留语言")
-                                gr.Markdown("语言识别 → Gopher / FineWeb 质量过滤 → MinHash 去重 → 隐私信息格式化")
-                            with gr.Accordion("FCD · 英文词汇难度", open=False):
-                                fcd = gr.Checkbox(label="启用 FCD 打分")
-                                with gr.Row():
-                                    freq = gr.Slider(0.1, 2, value=0.7, step=0.05, label="词频缩放")
-                                    wf = gr.Slider(0, 1, value=0.5, step=0.05, label="词频权重")
-                                    noun = gr.Slider(0, 1, value=0.7, step=0.05, label="名词权重")
-                            with gr.Accordion("CDF-GC · 中文生成复杂度（需要 CUDA GPU）", open=False):
-                                gc = gr.Checkbox(label="启用 CDF-GC 筛选")
-                                gc_rate = gr.Slider(0.01, 1, value=0.2, step=0.01, label="目标采样率（按 token 数）")
-                                tokenizer = gr.Textbox(label="Tokenizer 文件路径")
-                                ltp = gr.Textbox(label="LTP 模型目录")
-                                with gr.Row():
-                                    cuda = gr.Textbox(label="CUDA 设备", value="0")
-                                    gpu_workers = gr.Number(label="每张 GPU 的进程数", value=4, minimum=1, precision=0)
-                            with gr.Accordion("采样 · 基于 FCD 打分", open=False):
-                                sample = gr.Checkbox(label="启用采样")
-                                with gr.Row():
-                                    method = gr.Radio([("CDF", "cdf"), ("Hard", "hard"), ("Random", "random")],
-                                                      value="cdf", label="采样策略")
-                                    sample_rate = gr.Slider(0.01, 1, value=0.2, step=0.01, label="目标采样率（按文档数）")
-                                    unit = gr.Dropdown(["doc"], value="doc", label="采样单位（文档）")
-                                gr.Markdown("Hard 优先保留高分记录，Random 随机抽取，均按分片向下取整。CDF 结合高分抽取与概率采样，实际数量会波动。")
-                            workers = gr.Slider(1, 32, value=4, step=1, label="最大工作进程数")
-                            config_feedback = gr.Markdown(config_hint(config_values()), elem_classes="config-feedback")
-                            gr.Markdown("继续运行沿用上次配置和已完成阶段；重新运行将替换旧结果。")
+                            task_input_info = gr.HTML()
+                            form = WorkbenchForm()
                             rerun_ack = gr.Checkbox(label="我确认重新运行，替换此任务的旧结果", value=False, visible=False)
                             with gr.Row(elem_classes="run-actions"):
+                                form.feedback.render()
                                 start = gr.Button("开始处理", variant="primary")
                                 resume = gr.Button("继续运行")
                                 stop = gr.Button("停止", variant="stop", interactive=False)
                         with gr.Tab("结果与分析", id="results", render_children=True):
                             result_summary = gr.HTML()
-                            with gr.Row():
+                            with gr.Row(elem_classes="export-actions"):
                                 download = gr.Button("下载结果 ZIP")
                                 save = gr.Button("保存为数据集")
                             download_file = gr.File(label="下载文件", interactive=False, visible=False)
@@ -142,101 +112,142 @@ def build_app():
                                 with gr.Row():
                                     confirm_save = gr.Button("确认保存", variant="primary")
                                     cancel_save = gr.Button("取消")
-                            result_stats = gr.Dataframe(headers=["阶段", "记录数"], datatype=["str", "number"],
-                                                       interactive=False, label="处理统计", visible=False,
-                                                       elem_classes="stats-table")
                             result_preview = Preview("result", visible=False)
-                            with gr.Column(visible=False, elem_id="cleaning-audit") as audit_section:
-                                gr.Markdown("### 清洗详情\n按阶段查看被移除的原文及过滤原因。每条记录显示首个未通过的规则；采样未选中的记录不计入清洗。旧记录缺少原因时从存储目录推断，并在元数据中标注来源。")
-                                audit_stage = gr.Radio(
-                                    choices=[("语言过滤", "language"), ("质量过滤", "quality"), ("MinHash 去重", "dedup")],
-                                    value="language", label="清洗阶段")
-                                audit_preview = Preview("audit", audit=True)
                             with gr.Accordion("分数分布", open=False, visible=False) as score_section:
                                 score_type = gr.Dropdown(
-                                    [("FCD", "fcd"), ("GC · 词性熵", "gc:pos_ent"),
+                                    [("FCD", "fcd"), ("GC · 综合分数", "gc:score"), ("GC · 词性熵", "gc:pos_ent"),
                                      ("GC · 成分熵", "gc:con_ent"), ("GC · 依存熵", "gc:dep_ent"),
                                      ("GC · 依存树高度", "gc:avg_dep_height"), ("GC · 依存距离", "gc:avg_dep_dis")],
-                                    value="fcd", label="分数类型（GC 展示归一化分量）")
-                                gr.Markdown("图表基于采样前的全部分数。左图为概率密度，右图为累计比例。")
+                                    value="fcd", label="分数类型")
+                                gr.Markdown("基于采样前的全部分数，左图为概率密度，右图为累计比例。", elem_classes="helper")
                                 plot = gr.Button("绘制分布")
-                                score_plot = gr.Plot()
+                                score_plot = gr.Plot(show_label=False)
+                            with gr.Column(visible=False, elem_id="resample") as sample_section:
+                                sample_heading = gr.HTML()
+                                result_method, result_rate, result_note = sampling_controls()
+                                sample_now = gr.Button("新建采样任务", variant="primary")
+                            result_stats = gr.HTML(visible=False, elem_classes="stats-table")
+                            with gr.Column(visible=False, elem_id="cleaning-audit") as audit_section:
+                                gr.HTML('<h3>清洗详情</h3><p class="muted">查看被移除的原文及首个未通过的规则。'
+                                        '采样未选中的文档不计入清洗。</p>')
+                                audit_stage = gr.Radio(choices=[(label, key) for key, label in STAGES.items()],
+                                                       value="language", label="清洗阶段", show_label=False)
+                                audit_preview = Preview("audit", audit=True)
                         with gr.Tab("运行日志", id="logs", render_children=True):
-                            gr.Markdown("每 3 秒自动更新运行状态与最近日志。切换任务不会终止正在运行的任务。")
+                            gr.Markdown("每 3 秒更新运行状态与最近日志。切换任务不会中断处理。", elem_classes="helper")
                             logs = gr.Textbox(label="运行日志", lines=20, max_lines=24, interactive=False, elem_classes="log-area")
-                    refresh_task = gr.Button("刷新状态与结果", size="sm")
+                        with gr.Tab("任务管理", id="manage", render_children=True):
+                            with gr.Row(elem_classes="name-actions"):
+                                task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
+                                rename_job = gr.Button("重命名", scale=1)
+                                delete_job = gr.Button("删除任务", variant="stop", scale=1)
+                            with gr.Group(visible=False) as delete_dialog:
+                                gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
+                                with gr.Row():
+                                    confirm_delete = gr.Button("确认删除", variant="stop")
+                                    cancel_delete = gr.Button("取消")
         # Modal is a sibling of the workspace, never a child of a clipped sidebar.
         with gr.Column(visible=False, elem_id="dataset-modal") as add_dialog:
             with gr.Column(elem_id="dataset-dialog-card", min_width=0):
-                gr.Markdown("### 添加数据集")
-                upload = gr.File(label="上传 JSONL 或 ZIP（支持多个文件）", file_count="multiple",
-                                 file_types=[".jsonl", ".zip"], type="filepath", height=120)
+                gr.HTML('<h2>添加数据集</h2><p class="muted">支持多个 JSONL 文件或包含 JSONL 的 ZIP 压缩包。</p>')
+                upload = gr.File(show_label=False, file_count="multiple", elem_id="dataset-upload",
+                                 file_types=[".jsonl", ".zip"], type="filepath", height=150)
                 directory = gr.Textbox(label="或使用服务器目录", placeholder="/data/corpus",
                                        visible=bool(os.getenv("WEBUI_IMPORT_ROOT")) or
                                        os.getenv("WEBUI_HOST", "127.0.0.1") in ("127.0.0.1", "localhost", "::1"))
                 new_name = gr.Textbox(label="数据集名称", elem_id="new-dataset-name")
-                gr.Markdown("每行一个 JSON 对象，必须包含非空的 `text` 字符串。")
-                with gr.Row():
-                    confirm_add = gr.Button("确认导入", variant="primary")
-                    cancel_add = gr.Button("取消", elem_id="cancel-dataset")
+                gr.Markdown("每行一个 JSON 对象，必须包含非空的 `text` 字符串。", elem_classes="helper")
+                with gr.Row(elem_classes="dialog-actions"):
+                    cancel_add = gr.Button("取消", elem_id="cancel-dataset", scale=1)
+                    confirm_add = gr.Button("确认导入", variant="primary", scale=2)
         timer = gr.Timer(3)
         all_score_choices = score_type.choices
 
-        def score_options(task):
-            steps = task.load_config().get("steps", []) if task else []
+        def score_options(config):
+            kind = score_kind(config)
             choices = [choice for choice in all_score_choices
-                       if ("fcd" in steps and choice[1] == "fcd")
-                       or ("cdf_gc" in steps and choice[1].startswith("gc:"))]
-            return gr.update(choices=choices, value=choices[0][1] if choices else None)
+                       if (kind == "fcd" and choice[1] == "fcd")
+                       or (kind == "cdf_gc" and choice[1].startswith("gc:"))]
+            return gr.update(choices=choices, value=choices[0][1] if choices else None, visible=len(choices) > 1)
 
-        config_inputs = [clean, languages, fcd, freq, wf, noun, gc, gc_rate, tokenizer, ltp,
-                         cuda, gpu_workers, sample, method, sample_rate, unit, workers]
         selection = [current_dataset, current_task, current_mode]
+        task_outputs = [
+            task_status, logs, result_summary, result_stats, start, resume, stop, download, save, last_status,
+            score_section, delete_job, score_type, rerun_ack, sample_section, sample_heading, result_method,
+            result_rate, result_note, *form.outputs, audit_section, audit_stage,
+            audit_preview.section, *audit_preview.outputs, result_preview.section, *result_preview.outputs,
+        ]
         view_outputs = [
-            datasets, tasks, create_task, idle_panel, dataset_panel, task_panel,
-            dataset_header, dataset_new_name,
-            task_status, task_new_name, task_input_info, logs, result_summary, result_stats,
-            download_file, score_plot, delete_dialog, save_dialog, task_tabs,
-            start, resume, stop, download, save, last_status, config_feedback, score_section, delete_job, score_type, rerun_ack,
-        ] + config_inputs
-        view_outputs += [dataset_preview.section] + dataset_preview.outputs
-        view_outputs += [result_preview.section] + result_preview.outputs
-        view_outputs += [audit_section, audit_stage, audit_preview.section] + audit_preview.outputs
+            datasets, tasks, create_task, idle_panel, dataset_panel, task_panel, dataset_header, dataset_new_name,
+            task_new_name, task_input_info, download_file, score_plot, delete_dialog, save_dialog,
+            dataset_preview.section, *dataset_preview.outputs, *task_outputs,
+        ]
+
+        def task_view(task, state, task_drafts, *, restore=False, reset=True):
+            status = state.get("status")
+            busy = status in ("running", "stopping")
+            done = status == "completed"
+            config = task.load_config() if task else {}
+            values = task_drafts.get(task.task_id) if task else None
+            if not values:
+                values = config_values(task)
+            sampling = config.get("steps") == ["sample"]
+            summary, stats, output = result_view(task) if task else ("", [], 0)
+            stages = active_stages(config) if done else []
+            kind = sampling_source(task) if done else ""
+            score_count = scored_rows(stats)
+            heading = (f'<h3>从评分结果采样</h3><p class="muted">使用采样前的 {score_count:,} 条已评分文档。'
+                       '新任务独立保存，原结果保持不变。</p>') if kind else ""
+            return [
+                status_html(task) if task else "", task.get_log() if task else "", summary,
+                gr.update(value=statistics_table(stats), visible=done),
+                gr.update(value="开始处理" if status == "created" else "重新运行",
+                          interactive=bool(task) and not busy, visible=not busy),
+                gr.update(visible=status in ("error", "stopped"), interactive=not busy),
+                gr.update(visible=busy, interactive=status == "running"),
+                gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
+                gr.update(visible=bool(score_count)), gr.update(interactive=not busy),
+                score_options(config) if reset else gr.skip(),
+                gr.update(value=False, visible=bool(task) and status != "created" and not busy) if reset else gr.skip(),
+                gr.update(visible=bool(kind)), heading,
+                gr.update(visible=kind == "fcd", value="cdf") if reset else gr.skip(),
+                gr.update(label=rate_label(kind), value=0.2) if reset else gr.skip(),
+                sample_description(kind, "cdf", 0.2) if reset else gr.skip(),
+                *form.updates(values, busy, sampling, restore),
+                gr.update(visible=bool(stages)),
+                gr.update(choices=[(STAGES[key], key) for key in stages], value=stages[0] if stages else None)
+                if reset else gr.skip(),
+                *(audit_preview.reset() if reset else [gr.skip()] * (1 + len(audit_preview.outputs))),
+                *(result_preview.reset(bool(output)) if reset else
+                  [gr.update(visible=bool(output))] + [gr.skip()] * len(result_preview.outputs)),
+            ]
 
         def render(ds, tid, mode, task_drafts):
             task = Task(tid) if tid else None
             state = task.get_status() if task else {}
-            busy = state.get("status") in ("running", "stopping")
-            done = state.get("status") == "completed"
             dataset_path = Path(WORKSPACE_DIR) / ds if ds else None
             header = ""
             if ds and mode == "dataset" and dataset_path.is_dir():
                 count = len(list(dataset_path.glob("*.jsonl")))
                 header = f'<h2>{escape(ds)}</h2><p class="muted">{count} 个文件 · JSONL 数据集</p>'
-            summary, stats, output = result_view(task) if task else ("", [], 0)
-            values = task_drafts.get(tid, config_values(task))
-            controls = config_controls(values, busy)
-            scored = done and has_scores(stats)
+            info = ""
+            if task:
+                config = task.load_config()
+                source = "输入副本"
+                if config.get("steps") == ["sample"]:
+                    kind = "FCD" if score_kind(config) == "fcd" else "CDF-GC"
+                    source = f'{kind} 评分副本 · 来自任务 {escape(config["source_task"][5:])}'
+                info = f'<div class="input-summary">{source} · {task.count_input_rows():,} 条文档 · {task.count_input_files()} 个文件</div>'
             return [
                 gr.update(choices=dataset_choices(), value=ds if mode == "dataset" else None),
                 gr.update(choices=task_choices(), value=tid or None),
                 gr.update(interactive=bool(ds) and mode == "dataset"),
                 gr.update(visible=mode == "idle"), gr.update(visible=mode == "dataset"),
                 gr.update(visible=mode == "task"), header, ds,
-                status_html(task) if task else "", task.get_display_name() if task else "",
-                f"输入副本：**{task.count_input_rows():,} 条** · {task.count_input_files()} 个文件" if task else "",
-                task.get_log() if task else "", summary,
-                gr.update(value=stats, visible=done),
+                task.get_display_name() if task else "", info,
                 gr.update(value=None, visible=False), None, gr.update(visible=False), gr.update(visible=False),
-                gr.skip(),
-                gr.update(value="开始处理" if state.get("status") == "created" else "重新运行",
-                          interactive=bool(task) and not busy),
-                gr.update(interactive=bool(task) and state.get("status") in ("error", "stopped")),
-                gr.update(interactive=state.get("status") == "running"),
-                gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
-                config_hint(values), gr.update(visible=scored), gr.update(interactive=not busy), score_options(task),
-                gr.update(value=False, visible=bool(task) and state.get("status") != "created" and not busy),
-            ] + [dict(control, value=value) for value, control in zip(values, controls)] + dataset_preview.reset() + result_preview.reset(bool(output)) + [gr.update(visible=done and "data_clean" in task.load_config().get("steps", []) if task else False), gr.update(value="language")] + audit_preview.reset()
+                *dataset_preview.reset(), *task_view(task, state, task_drafts, restore=True),
+            ]
 
         def show_view(event):
             event = event.success(render, selection + [drafts], view_outputs,
@@ -256,15 +267,16 @@ def build_app():
                               tasks, selection, show_progress="hidden", concurrency_id="view-state"))
 
         def remember_config(tid, task_drafts, *values):
-            busy = bool(tid) and Task(tid).get_status().get("status") in ("running", "stopping")
+            task = Task(tid) if tid else None
+            busy = task and task.get_status().get("status") in ("running", "stopping")
+            sampling = task and task.load_config().get("steps") == ["sample"]
             if tid and not busy:
                 task_drafts = {**task_drafts, tid: list(values)}
-            return [task_drafts, config_hint(values)] + config_controls(values, busy)
+            return [task_drafts, *form.updates(values, busy, sampling)]
 
-        for control in config_inputs:
-            control.input(remember_config, [current_task, drafts] + config_inputs,
-                          [drafts, config_feedback] + config_inputs,
-                          show_progress="hidden", concurrency_id="view-state")
+        gr.on([control.input for control in form.inputs], remember_config,
+              [current_task, drafts, *form.inputs], [drafts, *form.outputs],
+              show_progress="hidden", concurrency_id="view-state", trigger_mode="always_last")
 
         def new_task(ds, mode):
             if not ds or mode != "dataset":
@@ -282,7 +294,7 @@ def build_app():
         for event in (app.load, refresh_lists.click):
             event(refresh_choices, outputs=[datasets, tasks], show_progress="hidden",
                   concurrency_id="view-state")
-        add_dataset.click(lambda: (gr.update(visible=True), None, "", next_dataset_name()),
+        gr.on([add_dataset.click, welcome_add.click], lambda: (gr.update(visible=True), None, "", next_dataset_name()),
                           outputs=[add_dialog, upload, directory, new_name], show_progress="hidden")
         cancel_add.click(lambda: (gr.update(visible=False), None, ""),
                          outputs=[add_dialog, upload, directory], show_progress="hidden")
@@ -325,28 +337,56 @@ def build_app():
         delete_job.click(lambda: gr.update(visible=True), outputs=delete_dialog)
         cancel_delete.click(lambda: gr.update(visible=False), outputs=delete_dialog)
 
-        def remove_task(tid, ds):
+        def remove_task(tid, ds, task_drafts):
             if Task(tid).get_status().get("status") in ("running", "stopping"):
                 raise gr.Error("请先停止任务，再删除")
             delete_task(tid)
-            return ds, "", "dataset" if ds else "idle"
+            # The next task can reuse this ID, including a new sampling task.
+            remaining = {key: value for key, value in task_drafts.items() if key != tid}
+            return ds, "", "dataset" if ds else "idle", remaining
 
-        show_view(confirm_delete.click(remove_task, [current_task, current_dataset], selection))
+        show_view(confirm_delete.click(remove_task, [current_task, current_dataset, drafts],
+                                       [*selection, drafts], concurrency_id="view-state"))
 
         def start_task(tid, acknowledged, *values):
             if not tid:
                 raise gr.Error("请先选择任务")
             if Task(tid).get_status().get("status") != "created" and not acknowledged:
-                raise gr.Error("请先勾选确认替换旧结果，或使用「继续运行」保留已完成阶段")
-            config = make_config(*values)
+                raise gr.Error("请先勾选确认替换旧结果")
+            task = Task(tid)
             try:
-                run_pipeline_async(Task(tid), config, config["workers"])
+                config = make_config(*values, previous=task.load_config())
+                run_pipeline_async(task, config, config["workers"])
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
             gr.Info("任务已启动，可在运行日志中查看进度")
 
-        show_view(start.click(start_task, [current_task, rerun_ack] + config_inputs,
+        show_view(start.click(start_task, [current_task, rerun_ack, *form.inputs],
                               concurrency_id="view-state"))
+
+        def describe_sampling(tid, method, rate):
+            kind = score_kind(Task(tid).load_config()) if tid else "none"
+            return sample_description(kind, method, rate)
+
+        gr.on([result_method.input, result_rate.input], describe_sampling,
+              [current_task, result_method, result_rate], result_note, show_progress="hidden",
+              concurrency_id="view-state", trigger_mode="always_last")
+
+        def launch_sample(tid, method, rate):
+            if not tid:
+                raise gr.Error("请先选择已评分的任务")
+            try:
+                with RUN_LOCK:
+                    task = create_sampling_task(Task(tid), method, rate)
+                    config = task.load_config()
+                    run_pipeline_async(task, config, config["workers"])
+            except (OSError, ValueError) as exc:
+                raise gr.Error(str(exc)) from exc
+            gr.Info("已创建独立采样任务，原评分结果已保留")
+            return "", task.task_id, "task"
+
+        show_view(sample_now.click(launch_sample, [current_task, result_method, result_rate],
+                                   selection, concurrency_id="view-state"))
 
         def resume_task(tid, task_drafts):
             task = Task(tid)
@@ -364,41 +404,26 @@ def build_app():
         show_view(resume.click(resume_task, [current_task, drafts], drafts,
                                concurrency_id="view-state"))
         show_view(stop.click(lambda tid: Task(tid).stop(), current_task))
-        def poll(tid, previous, task_drafts, force=False):
-            unchanged = (gr.skip(),) * len(poll_outputs)
-            # Refresh the task list even when browsing a dataset, so jobs don't
-            # appear stuck in "running" until they are selected again.
-            choices = gr.update(choices=task_choices())
-            if not tid:
-                return unchanged[:2] + (choices,) + unchanged[3:]
-            task = Task(tid)
-            state = task.get_status()
-            busy = state.get("status") in ("running", "stopping")
-            if state == previous and not busy and not force:
-                return unchanged[:2] + (choices,) + unchanged[3:]
-            done = state.get("status") == "completed"
-            summary, stats, output = result_view(task)
-            values = task_drafts.get(tid, config_values(task))
-            scored = done and has_scores(stats)
-            return (
-                status_html(task), task.get_log(), choices,
-                summary, gr.update(value=stats, visible=done), gr.update(visible=bool(output)),
-                gr.update(value="开始处理" if state.get("status") == "created" else "重新运行",
-                          interactive=not busy),
-                gr.update(interactive=state.get("status") in ("error", "stopped")),
-                gr.update(interactive=state.get("status") == "running"),
-                gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
-                gr.update(selected="results") if done and previous and previous.get("status") in ("running", "stopping") else gr.skip(),
-                gr.update(choices=dataset_choices()), config_hint(values), gr.update(visible=scored),
-                gr.update(interactive=not busy), score_options(task) if state != previous else gr.skip(),
-                gr.update(value=False, visible=state.get("status") != "created" and not busy)
-                if state != previous else gr.skip(),
-            ) + tuple(config_controls(values, busy)) + (gr.update(visible=done and "data_clean" in task.load_config().get("steps", [])),) + tuple(audit_preview.reset() if state != previous else [gr.skip()] * (1 + len(audit_preview.outputs)))
 
-        poll_outputs = [task_status, logs, tasks, result_summary, result_stats, result_preview.section,
-                        start, resume, stop, download, save, last_status, task_tabs, datasets,
-                        config_feedback, score_section, delete_job, score_type, rerun_ack] + config_inputs
-        poll_outputs += [audit_section, audit_preview.section] + audit_preview.outputs
+        def poll(tid, previous, task_drafts, force=False):
+            # Keep the task list current even when browsing another dataset.
+            choices = gr.update(choices=task_choices())
+            task = Task(tid) if tid else None
+            state = task.get_status() if task else {}
+            if not task or (state == previous and not force):
+                changes = [gr.skip() for _ in poll_outputs]
+                changes[0] = choices
+                if task and state.get("status") in ("running", "stopping"):
+                    changes[poll_outputs.index(logs)] = task.get_log()
+                return changes
+            completed = state.get("status") == "completed" and previous and previous.get("status") in ("running", "stopping")
+            return [
+                choices, gr.update(selected="results") if completed else gr.skip(),
+                gr.update(choices=dataset_choices()),
+                *task_view(task, state, task_drafts, reset=state != previous),
+            ]
+
+        poll_outputs = [tasks, task_tabs, datasets, *task_outputs]
         timer.tick(poll, [current_task, last_status, drafts], poll_outputs,
                    show_progress="hidden", concurrency_id="view-state")
         refresh_task.click(lambda tid, previous, saved: poll(tid, previous, saved, force=True),
@@ -457,13 +482,25 @@ def build_app():
         app.load(fn=None, js="""() => {
             if (window.__datasetDialogKeys) return;
             window.__datasetDialogKeys = true;
-            let opened = false;
+            let opened = false, opener;
+            // Drag feedback must also work when the browser suppresses :hover.
+            document.addEventListener('dragover', event => {
+                const area = event.target.closest?.('#dataset-upload .upload-container');
+                if (area) area.dataset.dragActive = 'true';
+            }, true);
+            for (const type of ['dragleave', 'drop', 'dragend']) {
+                document.addEventListener(type, event => {
+                    const area = document.querySelector('#dataset-upload [data-drag-active]');
+                    if (area && !area.contains(event.relatedTarget)) delete area.dataset.dragActive;
+                }, true);
+            }
             const syncDialog = () => {
                 const modal = document.getElementById('dataset-modal');
                 const visible = !!modal?.getClientRects().length;
                 if (visible === opened) return;
                 opened = visible;
                 const workspace = document.getElementById('workspace');
+                if (visible) opener = document.activeElement;
                 if (workspace) workspace.inert = visible;
                 if (visible) {
                     modal.setAttribute('role', 'dialog');
@@ -473,7 +510,7 @@ def build_app():
                         document.querySelector('#new-dataset-name textarea, #new-dataset-name input')?.focus();
                     });
                 } else {
-                    document.getElementById('add-dataset')?.focus();
+                    (opener?.closest('button') || document.getElementById('add-dataset'))?.focus();
                 }
             };
             new MutationObserver(syncDialog).observe(document.body, {
@@ -516,6 +553,6 @@ if __name__ == "__main__":
         auth=accounts or None,
         auth_message=f"{APP_TITLE} · 请登录",
         share=False, css=CUSTOM_CSS,
-        theme=gr.themes.Soft(primary_hue="indigo", neutral_hue="slate",
+        theme=gr.themes.Soft(primary_hue="teal", neutral_hue="slate",
                              font=["system-ui", "sans-serif"]),
     )

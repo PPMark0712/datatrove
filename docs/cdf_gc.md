@@ -4,9 +4,13 @@
 
 ## 在工作台运行
 
-选择中文 JSONL 数据集，新建任务后启用「CDF-GC」。若同时启用清洗，保留语言只选 `zh`。填写**服务器可读取**的 `tokenizer.json` 和 LTP 模型目录，选择 CUDA 设备并设置采样率。CDF-GC 自带概率采样步骤。完成后可以预览或下载输出，并在「分数分布」中查看归一化的 GC 分量。
+1. 选择中文 JSONL 数据集，新建任务，评分方式选「CDF-GC」。若开启目标语言筛选，只保留中文。填写**服务器可读取**的 `tokenizer.json` 和 LTP 模型目录，选择 CUDA 设备。
+2. 默认先评分，保留所有已评分的文档。完成后在「结果与分析」中预览正文和分数，查看各个 GC 分量的分布。
+3. 确定 token 预算后，从评分结果创建采样任务。采样任务保存独立的文档与分数副本，可以调整比例后重新运行。这个阶段只用 CPU，原评分结果会保留。
 
-环境需要可用的 CUDA 版 PyTorch 和 LTP。可用 `python -c "import torch; print(torch.cuda.is_available())"` 检查当前 Python 环境是否能访问 GPU。
+已有明确预算时，也可以在评分前开启「评分后立即采样」。任务直接输出抽取的文档，仍保留采样前的完整评分，方便尝试其他比例。
+
+评分环境需要可用的 CUDA 版 PyTorch 和 LTP。可用 `python -c "import torch; print(torch.cuda.is_available())"` 检查当前 Python 环境是否能访问 GPU。
 
 ## 原理
 
@@ -43,10 +47,8 @@ GC (Generative Complexity) 由 5 个分量组成，分别从词汇多样性和�
    - `LexicalDiversityCalculator` → pos_ent, con_ent
    - `SyntacticComplexityCalculator` → dep_ent, avg_dep_height, avg_dep_dis
    - `GcCombiner` → 合并两侧指标
-4. **归一化 + 采样概率**（CPU，单 worker）：
-   - `GcNormalizer` → 全局 min-max 归一化
-   - `ProbabilityCalculator` → 计算每篇文档的采样概率
-5. **执行采样**（CPU）：`ProbabilitySampler` → 按概率抛硬币，输出筛选后的 JSONL
+4. **归一化与分数标注**（CPU）：`GcNormalizer` 全局归一化，`GcAnnotator` 将分量及 token 数写回文档元数据。仅评分在此结束。
+5. **可选采样**（CPU）：`ProbabilityCalculator` 计算每篇文档的采样概率，`ProbabilitySampler` 按概率抽取文档。
 
 ## 前置准备
 
@@ -54,6 +56,30 @@ GC (Generative Complexity) 由 5 个分量组成，分别从词汇多样性和�
 - **Tokenizer**：准备目标 LLM 的 `tokenizer.json`（用于 token 计数）
 
 ## 使用
+
+### 分步评分与采样
+
+评分时省略采样率，保留 `annotated/` 和 `1_gc_data/6_normalized_gc/` 两个目录的原始分片和行序。减少 `--tasks` 后请使用新的输出目录，`--rerun` 会忽略检查点，但会拒绝混入多余的旧评分分片。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/data_select/cdf_gc.py --score-only \
+    --input_path /data/zh --glob_pattern "*.jsonl" --output_path /runs/zh_gc \
+    --tasks 8 --workers 4 --ltp_model_path /models/LTP/small \
+    --tokenizer_path /models/tokenizer.json
+```
+
+查看分数后，可以复用缓存执行采样。为每组预算使用不同的输出目录，方便比较。
+
+```bash
+python scripts/data_select/cdf_gc.py --sample-only \
+    --input_path /runs/zh_gc/annotated \
+    --score_path /runs/zh_gc/1_gc_data/6_normalized_gc \
+    --output_path /runs/zh_sample_20 --sample_rate 0.2 --workers 4
+```
+
+采样时程序按评分分片数分配任务，逐行核对 token 数、原始分量和归一化分量。请勿对分片进行重命名、合并、截断或重新排序。使用相同的输出目录再次执行 `--sample-only` 会重新计算采样概率并替换采样结果。若结果目录中存在本次采样范围之外的 JSONL 分片，程序会停止并提示更换输出目录。
+
+### 一次完成评分与采样
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3
@@ -75,20 +101,24 @@ python scripts/data_select/cdf_gc.py \
 | `--input_path` | 路径 | 输入 JSONL 文件夹 | — | 是 |
 | `--glob_pattern` | 通配符 | 匹配输入文件的模式 | 全部文件 | 否 |
 | `--output_path` | 路径 | 输出文件夹 | — | 是 |
-| `--tasks` | 整数 | 任务总数，输入文件平均分配 | 32 | 否 |
+| `--score-only` | 标志 | 仅评分，保留所有已评分文档 | False | 否 |
+| `--sample-only` | 标志 | 仅采样，输入为 `annotated/` 目录，与 `--score-only` 互斥 | False | 否 |
+| `--score_path` | 路径 | 仅采样时指定归一化分量目录 | `output_path/1_gc_data/6_normalized_gc` | 否 |
+| `--tasks` | 整数 | 评分时的分片数，仅采样时由缓存自动确定 | 32 | 否 |
 | `--workers` | 整数 | CPU worker 数 | 32 | 否 |
 | `--workers_per_gpu` | 整数 | 依存分析阶段每 GPU 的 worker 数 | 1 | 否 |
-| `--sample_rate` | 浮点数 | 采样率 | — | 是 |
+| `--sample_rate` | 浮点数 | 目标 token 比例，范围为 (0, 1] | — | 采样时 |
 | `--rate_for_hard_sample` | 浮点数 | 采样量中 hard sample 占比 | 0.4 | 否 |
 | `--ltp_model_path` | 路径 | LTP 模型路径 | — | 否 |
-| `--tokenizer_path` | 路径 | tokenizer.json 路径 | — | 是 |
-| `--limit` | 整数 | 每个 worker 最大处理样本数（测试用） | -1 | 否 |
+| `--tokenizer_path` | 路径 | tokenizer.json 路径 | — | 评分时 |
+| `--limit` | 整数 | 每个评分分片最大样本数，单独采样时必须读取整份分片 | -1 | 否 |
 | `--rerun` | 标志 | 忽略检查点，全部重跑 | False | 否 |
 
 ## 输出目录结构
 
 ```
 output_path/
+├── annotated/                       # 全部已评分文档，保留原文和分数
 ├── 1_gc_data/
 │   ├── 1_dependency_parsing/          # 依存句法分析中间结果
 │   ├── 2_part_of_speech_predicting/   # 词性预测中间结果
@@ -102,12 +132,12 @@ output_path/
 └── logs/
 ```
 
-最终结果在 `output_path/2_sampling/2_sample_result/` 下的 `.jsonl` 文件中。
+评分结果在 `annotated/` 中，每条文档的 `metadata` 包含 token 数 `token_count`、原始分量 `org_gc`、归一化分量 `normalized_gc` 和用于排序的等权总分 `gc_score`。启用采样后，筛选结果位于 `2_sampling/2_sample_result/`，文档仍保留分数。
 
 ## GPU 使用说明
 
 - 仅依存句法分析阶段需要 GPU，其余步骤只用 CPU。依存分析被安排为第一步，完成后即释放 GPU。
-- 必须设置 `CUDA_VISIBLE_DEVICES`，代码会自动使用所有可见 GPU。
+- 评分时必须设置 `CUDA_VISIBLE_DEVICES`。`--sample-only` 无需 CUDA、LTP 模型或 tokenizer。
 - `--workers_per_gpu` 允许多进程共享同一 GPU（经测试 4 进程共享一张 3090 可达较高利用率）。
 
 ## 扩展至其他语言
