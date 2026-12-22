@@ -14,5 +14,5 @@ def input_adapter(self, data: dict, path: str, id_in_file: int | str):
 
 
 def output_adapter(self, document: Document) -> dict:
-    data = {key: val for key, val in dataclasses.asdict(document).items() if val}
+    data = {key: val for key, val in dataclasses.asdict(document).items() if val or key == "id"}
     return data

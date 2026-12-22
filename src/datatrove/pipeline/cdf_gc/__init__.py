@@ -8,4 +8,4 @@ from .gc_calculator import (
     GcCombiner,
     GcNormalizer
 )
-from .cdf_sampler import ProbabilityCalculator, ProbabilitySampler
+from .cdf_sampler import GcAnnotator, ProbabilityCalculator, ProbabilitySampler

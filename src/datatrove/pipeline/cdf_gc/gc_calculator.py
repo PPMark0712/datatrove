@@ -44,7 +44,7 @@ class DocumentPartOfSpeechPredictor(PipelineStep):
 
     def run(self, data: DocumentsPipeline, rank: int = 0, world_size: int = 1):
         with self.track_time():
-            output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w")
+            output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w", encoding="utf-8")
             for doc_idx, doc in enumerate(data):
                 words, pos_tags = self.pos_predictor.predict(preprocess_text(doc.text))
                 content_words = self.pos_predictor.get_content_words(words, pos_tags)
@@ -73,7 +73,7 @@ class LexicalDiversityCalculator(PipelineStep):
 
     def run(self, data: DocumentsPipeline, rank: int = 0, world_size: int = 1):
         with self.track_time():
-            input_file = self.input_folder.open(f"{rank:05d}.jsonl", mode="r")
+            input_file = self.input_folder.open(f"{rank:05d}.jsonl", mode="r", encoding="utf-8")
             output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w")
             for line in input_file:
                 item = json.loads(line)
@@ -111,7 +111,7 @@ class DocumentDependencyParser(PipelineStep):
         with self.track_time():
             local_rank = self._local_rank
             model = DependencyParser(self.language, local_rank % self.n_gpus, **self.kwargs)
-            output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w")
+            output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w", encoding="utf-8")
             for doc_id, doc in enumerate(data):
                 parsed_sentences = model.predict(doc.text)
                 output_file.write(json.dumps({
@@ -151,7 +151,7 @@ class SyntacticComplexityCalculator(PipelineStep):
 
     def run(self, data: DocumentsPipeline = None, rank: int = 0, world_size: int = 1):
         with self.track_time():
-            input_file = self.input_folder.open(f"{rank:05d}.jsonl", mode="r")
+            input_file = self.input_folder.open(f"{rank:05d}.jsonl", mode="r", encoding="utf-8")
             output_file = self.output_folder.open(f"{rank:05d}.jsonl", mode="w")
             for doc_id, line in enumerate(input_file):
                 item = json.loads(line)
@@ -172,8 +172,9 @@ class SyntacticComplexityCalculator(PipelineStep):
                             continue
                         total_dependency_distance += abs(i - parent)
 
-                avg_dep_height = total_tree_height / total_tree_cnt
-                avg_dep_dis = total_dependency_distance / total_edge_cnt
+                # Punctuation-only documents and single words may have no trees or edges.
+                avg_dep_height = total_tree_height / total_tree_cnt if total_tree_cnt else 0
+                avg_dep_dis = total_dependency_distance / total_edge_cnt if total_edge_cnt else 0
 
                 output_file.write(json.dumps({
                     # "doc_id": doc_id,
@@ -224,7 +225,9 @@ class GcCombiner(PipelineStep):
 
             lexical_diversity_items = lexical_diversity_generator()
             syntactic_complexity_items = syntactic_complexity_generator()
-            for doc_id, (lexical_diversity_item, syntactic_complexity_item) in enumerate(zip(lexical_diversity_items, syntactic_complexity_items)):
+            for lexical_diversity_item, syntactic_complexity_item in zip(
+                lexical_diversity_items, syntactic_complexity_items, strict=True
+            ):
                 output_file.write(json.dumps({
                     # "doc_id": doc_id,
                     **lexical_diversity_item,

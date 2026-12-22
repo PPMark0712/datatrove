@@ -62,7 +62,7 @@ class DiskWriter(PipelineStep, ABC):
         Returns: a dictionary to write to disk
 
         """
-        data = {key: val for key, val in dataclasses.asdict(document).items() if val}
+        data = {key: val for key, val in dataclasses.asdict(document).items() if val or key == "id"}
         if self.expand_metadata and "metadata" in data:
             data |= data.pop("metadata")
         return data
@@ -93,8 +93,10 @@ class DiskWriter(PipelineStep, ABC):
         Returns: the final replaced path for this document
 
         """
+        # A document's metadata may contain "rank". Only the executor can select
+        # the output shard, otherwise parallel writers can overwrite each other.
         return self.output_filename.substitute(
-            {"rank": str(rank).zfill(5), "id": document.id, **document.metadata, **kwargs}
+            {"id": document.id, **document.metadata, **kwargs, "rank": str(rank).zfill(5)}
         )
 
     @abstractmethod

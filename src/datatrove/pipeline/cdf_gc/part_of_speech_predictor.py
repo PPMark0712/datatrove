@@ -1,6 +1,4 @@
 from abc import ABC, abstractmethod
-import nltk
-import jieba.posseg
 
 
 def is_alpha_word(word: str) -> bool:
@@ -19,6 +17,8 @@ class BasePartOfSpeechPredictor(ABC):
 
 class EnglishPartOfSpeechPredictor(BasePartOfSpeechPredictor):
     def __init__(self, **kwargs):
+        import nltk
+
         super().__init__()
         if "nltk_data_path" in kwargs:
             nltk.data.path.append(kwargs["nltk_data_path"])
@@ -30,6 +30,8 @@ class EnglishPartOfSpeechPredictor(BasePartOfSpeechPredictor):
         ]
 
     def predict(self, text: str):
+        import nltk
+
         tokens = nltk.word_tokenize(text)
         words, pos_tags = [], []
         for word, pos in nltk.pos_tag(tokens):
@@ -49,6 +51,8 @@ class ChinesePartOfSpeechPredictor(BasePartOfSpeechPredictor):
         self.content_words_pos_tags = ['n', 'v', 'a', 'm', 'q', 'd', 'b', 'r', 't', 's', 'f', 'an', 'nr', 'nrfg', 'nrt', 'ns', 'nt', 'nz', 'vn']
 
     def predict(self, text: str):
+        import jieba.posseg
+
         words, pos_tags = [], []
         for word, pos in jieba.posseg.cut(text):
             if not is_alpha_word(word):

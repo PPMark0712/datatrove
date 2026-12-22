@@ -4,7 +4,7 @@ from collections import Counter
 from datatrove.data import Document
 from datatrove.pipeline.filters.base_filter import BaseFilter
 from datatrove.pipeline.writers.disk_base import DiskWriter
-from datatrove.utils.text import split_into_words, preprocess_for_repetition
+from datatrove.utils.text import preprocess_for_repetition, split_into_words
 from datatrove.utils.typeshelper import Languages
 
 
@@ -125,6 +125,10 @@ class GopherRepetitionFilter(BaseFilter):
             return False, "dup_line_char_frac"
 
         text = preprocess_for_repetition(text)
+        # A line of bullet markers may normalize to nothing. It has no n-grams
+        # to repeat, even when no language or minimum-length check precedes us.
+        if not text:
+            return True
         words = split_into_words(text, self.language)
 
         for n, n_frac in self.top_n_grams:
@@ -133,11 +137,11 @@ class GopherRepetitionFilter(BaseFilter):
                 continue
             top_char_length = find_top_duplicate(n_grams)
             if top_char_length / len(text) > n_frac:
-                return False, f"top_n_gram"
+                return False, f"top_{n}_gram"
 
         for n, n_frac in self.dup_n_grams:
             n_duplicates_char = find_all_duplicate(words, n)
             if n_duplicates_char / len(text) > n_frac:
-                return False, f"duplicated_n_grams"
+                return False, f"duplicated_{n}_n_grams"
 
         return True

@@ -16,6 +16,8 @@ REASONS = {
     "dup_para_frac": "重复段落比例过高", "dup_para_char_frac": "重复段落字符比例过高",
     "dup_line_frac": "重复行比例过高", "dup_line_char_frac": "重复行字符比例过高",
     "top_n_gram": "高频 n-gram 比例过高", "duplicated_n_grams": "重复 n-gram 比例过高",
+    **{f"top_{n}_gram": f"高频 {n}-gram 比例过高" for n in range(2, 5)},
+    **{f"duplicated_{n}_n_grams": f"重复 {n}-gram 比例过高" for n in range(5, 11)},
     "line_punct_ratio": "行末标点比例不足", "short_line_ratio": "短行比例过高",
     "char_dup_ratio": "重复行字符比例过高", "list_ratio": "换行与词数比过高", "empty": "空文本",
 }

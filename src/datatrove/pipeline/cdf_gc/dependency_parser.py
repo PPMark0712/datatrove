@@ -1,5 +1,4 @@
 from abc import ABC, abstractmethod
-from ltp import LTP
 
 
 def split_into_sentences(text: str, max_length: int, punctuations: str):
@@ -37,11 +36,11 @@ class ChineseDependencyParser(BaseDependencyParser):
     _requires_dependencies = ["ltp"]
     
     def __init__(self, gpu_id: int, **kwargs):
+        # Reading previously scored data does not require LTP or PyTorch.
+        from ltp import LTP
+
         super().__init__()
-        if "ltp_model_path" in kwargs:
-            ltp_model_path = kwargs["ltp_model_path"]
-        else:
-            ltp_model_path = "LTP/small"
+        ltp_model_path = kwargs.get("ltp_model_path") or "LTP/small"
         self.ltp = LTP(ltp_model_path).to(f"cuda:{gpu_id}")
         self.batch_size = kwargs.get("batch_size", 32)
         self.max_length = kwargs.get("max_length", 128)

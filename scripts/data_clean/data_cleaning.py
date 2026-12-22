@@ -1,43 +1,27 @@
-import os
-import dataclasses
-from functools import partial
+"""Run the selected cleaning rules, retaining per-stage exclusions and resumable logs."""
 
+import re
+from os.path import join
+from pathlib import Path
+
+from datatrove.data import Document
 from datatrove.executor.local import LocalPipelineExecutor
-from datatrove.pipeline.dedup import MinhashDedupCluster, MinhashDedupFilter, MinhashDedupSignature
-from datatrove.pipeline.dedup.minhash import MinhashConfig, MinhashDedupBuckets
-from datatrove.pipeline.filters import (
-    C4QualityFilter,
-    FineWebQualityFilter,
-    GopherQualityFilter,
-    GopherRepetitionFilter,
-    LanguageFilter,
-    LambdaFilter
+from datatrove.pipeline.dedup.minhash import (
+    MinhashConfig,
+    MinhashDedupBuckets,
+    MinhashDedupCluster,
+    MinhashDedupFilter,
+    MinhashDedupSignature,
 )
+from datatrove.pipeline.filters import FineWebQualityFilter, GopherQualityFilter, GopherRepetitionFilter, LanguageFilter
 from datatrove.pipeline.formatters import PIIFormatter
 from datatrove.pipeline.readers import JsonlReader
 from datatrove.pipeline.tokens import TokensCounter
 from datatrove.pipeline.writers.jsonl import JsonlWriter
-from datatrove.utils.hashing import HashConfig
 from datatrove.utils.common_argparser import get_common_argparser
-from datatrove.data import Document
-
-
-def raw_input_adapter(self, data: dict, path: str, id_in_file: int | str):
-    # Adapts raw input data to the internal initial format
-    return {
-        "text": data.pop("text", ""),
-        "id": data.pop("id", f"{path}/{id_in_file}"),
-        "metadata": {
-            **data.pop("metadata", {}),
-            **data
-        },
-    }
-
-
-def output_adapter(self, document: Document) -> dict:
-    # Converts internal Document object to a unified output format
-    data = {key: val for key, val in dataclasses.asdict(document).items() if val}
-    return data
+from datatrove.utils.hashing import HashConfig
+from datatrove.utils.io_adapters import input_adapter, output_adapter
+from datatrove.utils.word_tokenizers import WhitespaceTokenizer
 
 
 def duplicate_output_adapter(self, document: Document) -> dict:
@@ -48,277 +32,192 @@ def duplicate_output_adapter(self, document: Document) -> dict:
 
 class AuditedLanguageFilter(LanguageFilter):
     def filter(self, doc):
-        keep = super().filter(doc)
-        if keep:
-            return True
-        reason = "other_language" if doc.metadata["language"] not in self.languages else "low_language_score"
-        return False, reason
+        # The base filter also tests *secondary* predictions. Apply both rules to
+        # the single best prediction that determines the document's output folder.
+        super().filter(doc)
+        if self.languages is not None and doc.metadata["language"] not in self.languages:
+            return False, "other_language"
+        if doc.metadata["language_score"] < self.language_threshold:
+            return False, "low_language_score"
+        return True
 
 
-def processed_input_adapter(self, data: dict, path: str, id_in_file: int | str):
-    # Adapts processed output-format data back to the internal format
-    return {
-        "text": data.pop("text", ""),
-        "id": data.pop("id", f"{path}/{id_in_file}"),
-        "metadata": {
-            **data.pop("metadata", {}),
-            **data
-        },
-    }
+class LanguageExclusionWriter(JsonlWriter):
+    def write(self, document, rank=0):
+        # Keep the established audit paths while storing the precise reason in metadata.
+        low_score = document.metadata["filter_reason"] == "low_language_score"
+        folder = "2_below_language_score_threshold" if low_score else "1_other_languages"
+        super().write(document, rank, folder=folder)
 
 
-def wudao_adapter(self, data: dict, path: str, id_in_file: int | str):
-    return {
-        "text": data.pop("title") + "\n" + data.pop("content"),
-        "id": data.pop("id", f"{path}/{id_in_file}"),
-        "media": data.pop("media", []),
-        "metadata": data,
-    }
+class UnfilteredWriter(JsonlWriter):
+    """Choose a tokenizer for downstream filters without running or emulating language ID."""
+
+    def write(self, document, rank=0):
+        language = document.metadata.get("language")
+        if language not in ("zh", "en"):
+            language = "zh" if re.search(r"[\u3400-\u9fff]", document.text) else "und"
+        # Do not overwrite an existing language label or use arbitrary metadata as a path.
+        super().write(document, rank, language=language)
 
 
-def get_args():
+def get_args(argv=None):
     parser = get_common_argparser()
     parser.add_argument("--languages", nargs="+", default=["zh"])
     parser.add_argument("--tokenizer_path", type=str, default=None)
-    args = parser.parse_args()
+    for name, help_text in (
+        ("language-filter", "Skip both language checks and fastText identification"),
+        ("language-match", "Accept all predicted languages"),
+        ("language-score", "Skip the minimum language confidence of 0.65"),
+        ("quality-filter", "Skip all Gopher and FineWeb checks"),
+        ("gopher-repetition", "Skip within-document repetition checks"),
+        ("gopher-quality", "Skip Gopher word and formatting checks"),
+        ("fineweb-quality", "Skip FineWeb line quality checks"),
+        ("minhash", "Skip near-duplicate document removal"),
+        ("pii", "Keep original email addresses and IP addresses"),
+    ):
+        parser.add_argument(f"--no-{name}", dest=name.replace("-", "_"), action="store_false", help=help_text)
+    args = parser.parse_args(argv)
+    args.language_filter = args.language_filter and (args.language_match or args.language_score)
+    args.quality_filter = args.quality_filter and (args.gopher_repetition or args.gopher_quality or args.fineweb_quality)
     return args
 
 
+def run_stage(args, stage, pipeline, tasks=None):
+    tasks = args.tasks if tasks is None else tasks
+    LocalPipelineExecutor(
+        pipeline=pipeline,
+        tasks=tasks,
+        workers=min(tasks, args.workers),
+        logging_dir=join(args.output_path, "logs", stage),
+        skip_completed=not args.rerun,
+    ).run()
+
+
+def partition_inputs(args):
+    reader = JsonlReader(args.input_path, glob_pattern=args.glob_pattern, adapter=input_adapter, limit=args.limit)
+    if not (args.language_filter or args.quality_filter or args.minhash):
+        # Formatting alone needs neither a classifier nor a tokenizer partition.
+        yield "all", reader
+        return
+
+    stage = "1_language_filter" if args.language_filter else "tokenizer_groups"
+    folder = Path(args.output_path) / stage
+    pipeline = [reader]
+    if args.language_filter:
+        pipeline.append(
+            AuditedLanguageFilter(
+                languages=args.languages if args.language_match else None,
+                language_threshold=0.65 if args.language_score else 0,
+                label_only=True,
+                exclusion_writer=LanguageExclusionWriter(
+                    str(folder / "removed"), output_filename="${folder}/${rank}.jsonl", compression=None
+                ),
+            )
+        )
+    writer = JsonlWriter if args.language_filter else UnfilteredWriter
+    pipeline.append(writer(str(folder / "output"), output_filename="${language}/${rank}.jsonl", compression=None))
+    run_stage(args, stage, pipeline)
+    for partition in sorted((folder / "output").glob("*")):
+        if partition.is_dir() and any(partition.glob("*.jsonl")):
+            yield partition.name, JsonlReader(str(partition), adapter=input_adapter)
+
+
 def gopher_quality_options(language: str) -> dict:
-    """Keep quality checks enabled, with word rules adapted to Chinese."""
+    """Use language-specific stop words only where the workbench has a matching list."""
     if language == "zh":
         return {
             "min_avg_word_length": 1,
             "stop_words": ["的", "了", "在", "是", "和", "有", "也", "与", "对"],
         }
+    if language != "en":
+        return {"min_stop_words": None}
     return {}
 
 
-def main():
-    args = get_args()
-    MAIN_OUTPUT_PATH = args.output_path
-    LOG_PATH = os.path.join(MAIN_OUTPUT_PATH, "logs")
-    LANGUAGE_FILTER_PATH = os.path.join(MAIN_OUTPUT_PATH, "1_language_filter")
-    LANGUAGE_FILTER_REMOVE_PATH = os.path.join(LANGUAGE_FILTER_PATH, "removed")
-    LANGUAGE_FILTER_OUTPUT_PATH = os.path.join(LANGUAGE_FILTER_PATH, "output")
+def quality_filters(args, language, tokenizer, folder):
+    def exclusions(rule):
+        return JsonlWriter(
+            join(folder, "removed", rule), output_filename="${filter_reason}/${rank}.jsonl", compression=None
+        )
 
-    QUALITY_FILTERING_PATH = os.path.join(MAIN_OUTPUT_PATH, "2_quality_filter")
+    if args.gopher_repetition:
+        yield GopherRepetitionFilter(
+            language=tokenizer,
+            dup_n_grams=((5, 0.25), (6, 0.23), (7, 0.20), (8, 0.19), (9, 0.18), (10, 0.17)),
+            exclusion_writer=exclusions("1_gopher_repetition_filter"),
+        )
+    if args.gopher_quality:
+        yield GopherQualityFilter(
+            language=tokenizer,
+            **gopher_quality_options(language),
+            exclusion_writer=exclusions("2_gopher_quality_filter"),
+        )
+    if args.fineweb_quality:
+        yield FineWebQualityFilter(language=tokenizer, exclusion_writer=exclusions("4_fineweb_quality_filter"))
 
-    MINHASH_PATH = os.path.join(MAIN_OUTPUT_PATH, "3_minhash_deduplication")
-    
-    """
-    ==============================
-    1. language filter
-    ==============================
-    """
-    def above_language_threshold(doc, language_threshold=0.65):
-        return doc.metadata["language_score"] >= language_threshold
-    
-    language_filter_executor = LocalPipelineExecutor(
-        pipeline=[
-            JsonlReader(
-                args.input_path,
-                glob_pattern=args.glob_pattern,
-                adapter=raw_input_adapter,
-                limit=args.limit,
-            ),
-            AuditedLanguageFilter(
-                languages=args.languages,
-                exclusion_writer=JsonlWriter(
-                    os.path.join(LANGUAGE_FILTER_REMOVE_PATH, "1_other_languages"),
-                    adapter=output_adapter,
-                    compression=None
-                )
-            ),
-            LambdaFilter(
-                filter_function=partial(above_language_threshold, language_threshold=0.65),
-                exclusion_writer=JsonlWriter(
-                    os.path.join(LANGUAGE_FILTER_REMOVE_PATH, "2_below_language_score_threshold"),
-                    adapter=output_adapter,
-                    compression=None
-                )
-            ),
-            JsonlWriter(
-                LANGUAGE_FILTER_OUTPUT_PATH,
-                output_filename="${language}/${rank}.jsonl",
-                adapter=output_adapter,
-                compression=None,
-            )
-        ],
-        tasks=args.tasks,
-        workers=args.workers,
-        logging_dir=os.path.join(LOG_PATH, "1_language_filter"),
-        skip_completed=not args.rerun
+
+def prepare_minhash(args, stage, reader, tokenizer):
+    folder = join(args.output_path, stage)
+    signatures = join(folder, "1_signatures")
+    buckets = join(folder, "2_buckets")
+    remove_ids = join(folder, "3_remove_ids")
+    config = MinhashConfig(
+        hash_config=HashConfig(hash_fc="sha1", precision=64),
+        num_buckets=14,
+        hashes_per_bucket=8,
+        n_grams=5,
     )
-    language_filter_executor.run()
+    run_stage(
+        args,
+        join(stage, "1_signatures"),
+        [reader, MinhashDedupSignature(language=tokenizer, output_folder=signatures, config=config)],
+    )
+    run_stage(
+        args,
+        join(stage, "2_buckets"),
+        [MinhashDedupBuckets(input_folder=signatures, output_folder=buckets, config=config)],
+        tasks=config.num_buckets,
+    )
+    run_stage(
+        args,
+        join(stage, "3_cluster"),
+        [MinhashDedupCluster(input_folder=buckets, output_folder=remove_ids, config=config)],
+        tasks=1,
+    )
+    return MinhashDedupFilter(
+        input_folder=remove_ids,
+        exclusion_writer=JsonlWriter(
+            join(folder, "4_result", "removed"), adapter=duplicate_output_adapter, compression=None
+        ),
+    )
 
-    """
-    ==============================
-    2. quality filter
-    ==============================
-    """
 
-    if not os.path.isdir(LANGUAGE_FILTER_OUTPUT_PATH):
-        print("[SKIP] No documents survived language filtering.")
-        return
-    language_folders = sorted(os.listdir(LANGUAGE_FILTER_OUTPUT_PATH))
-    for language in language_folders:
-        QUALITY_FILTERING_REMOVE_PATH = os.path.join(QUALITY_FILTERING_PATH, language, "removed")
-        QUALITY_FILTERING_OUTPUT_PATH = os.path.join(QUALITY_FILTERING_PATH, language, "output")
-        quality_filter_executor = LocalPipelineExecutor(
-            pipeline=[         
-                JsonlReader(
-                    os.path.join(LANGUAGE_FILTER_OUTPUT_PATH, language),
-                    adapter=processed_input_adapter,
-                ),
-                GopherRepetitionFilter(
-                    language=language,
-                    # top_n_grams=((2, 0.083799), (3, 0.092784), (4, 0.106796)),
-                    dup_n_grams=((5, 0.25), (6, 0.23), (7, 0.20), (8, 0.19), (9, 0.18), (10, 0.17)),
-                    exclusion_writer=JsonlWriter(
-                        os.path.join(QUALITY_FILTERING_REMOVE_PATH, "1_gopher_repetition_filter"),
-                        output_filename="${filter_reason}/${rank}.jsonl",
-                        adapter=output_adapter,
-                        compression=None
-                    )
-                ),
-                GopherQualityFilter(
-                    language=language,
-                    **gopher_quality_options(language),
-                    exclusion_writer=JsonlWriter(
-                        os.path.join(QUALITY_FILTERING_REMOVE_PATH, "2_gopher_quality_filter"),
-                        output_filename="${filter_reason}/${rank}.jsonl",
-                        adapter=output_adapter,
-                        compression=None
-                    )
-                ),
-                FineWebQualityFilter(
-                    language=language,
-                    exclusion_writer=JsonlWriter(
-                        os.path.join(QUALITY_FILTERING_REMOVE_PATH, "4_fineweb_quality_filter"),
-                        output_filename="${filter_reason}/${rank}.jsonl",
-                        adapter=output_adapter,
-                        compression=None
-                    )
-                ),
-                JsonlWriter(
-                    QUALITY_FILTERING_OUTPUT_PATH,
-                    adapter=output_adapter,
-                    compression=None
-                )
-            ],
-            tasks=args.tasks,
-            workers=args.workers,
-            logging_dir=os.path.join(LOG_PATH, "2_quality_filter", language),
-            skip_completed=not args.rerun
-        )
-        quality_filter_executor.run()
+def main(argv=None):
+    args = get_args(argv)
+    for language, reader in partition_inputs(args):
+        tokenizer = language if language in ("en", "zh") else WhitespaceTokenizer()
+        if args.quality_filter:
+            stage = join("2_quality_filter", language)
+            folder = join(args.output_path, stage)
+            output = join(folder, "output")
+            filters = quality_filters(args, language, tokenizer, folder)
+            run_stage(args, stage, [reader, *filters, JsonlWriter(output, compression=None)])
+            if not any(Path(output).glob("*.jsonl")):
+                continue
+            reader = JsonlReader(output, adapter=input_adapter)
 
-        if not os.path.isdir(QUALITY_FILTERING_OUTPUT_PATH) or not os.listdir(QUALITY_FILTERING_OUTPUT_PATH):
-            print(f"[SKIP] No documents survived quality filtering for language '{language}', skipping minhash dedup.")
-            continue
-    
-        """
-        ==============================
-        3. minhash deduplication
-        ==============================
-        Note: High memory usage; potential bugs.
-        """
-        MINHASH_SIGNATURE_PATH = os.path.join(MINHASH_PATH, language, "1_signatures")
-        MINHASH_BUCKETS_PATH = os.path.join(MINHASH_PATH, language, "2_buckets")
-        MINHASH_REMOVE_IDS_PATH = os.path.join(MINHASH_PATH, language, "3_remove_ids")
-        MINHASH_RESULT_PATH = os.path.join(MINHASH_PATH, language, "4_result")
-
-        minhash_config = MinhashConfig(
-            hash_config=HashConfig(
-                hash_fc="sha1",  # better precision -> fewer false positives (collisions)
-                precision=64,
-            ),
-            num_buckets=14,
-            hashes_per_bucket=8,
-            n_grams=5,
-        )
-
-        MINHASH_INPUT_READER = JsonlReader(
-            QUALITY_FILTERING_OUTPUT_PATH,
-            adapter=processed_input_adapter,
-        )
-
-        minhash_signature_executor = LocalPipelineExecutor(
-            pipeline=[
-                MINHASH_INPUT_READER,
-                MinhashDedupSignature(
-                    language=language,
-                    output_folder=MINHASH_SIGNATURE_PATH,
-                    config=minhash_config
-                ),
-            ],
-            tasks=args.tasks,
-            workers=args.workers,
-            logging_dir=os.path.join(LOG_PATH, "3_minhash_deduplication", language, "1_signatures"),
-            skip_completed=not args.rerun
-        )
-
-        minhash_buckets_executor = LocalPipelineExecutor(
-            pipeline=[
-                MinhashDedupBuckets(
-                    input_folder=MINHASH_SIGNATURE_PATH,
-                    output_folder=MINHASH_BUCKETS_PATH,
-                    config=minhash_config
-                ),
-            ],
-            tasks=minhash_config.num_buckets,
-            workers=args.workers,
-            logging_dir=os.path.join(LOG_PATH, "3_minhash_deduplication", language, "2_buckets"),
-            skip_completed=not args.rerun,
-            depends=minhash_signature_executor,
-        )
-
-        minhash_cluster_executor = LocalPipelineExecutor(
-            pipeline=[
-                MinhashDedupCluster(
-                    input_folder=MINHASH_BUCKETS_PATH,
-                    output_folder=MINHASH_REMOVE_IDS_PATH,
-                    config=minhash_config,
-                ),
-            ],
-            tasks=1,
-            logging_dir=os.path.join(LOG_PATH, "3_minhash_deduplication", language, "3_cluster"),
-            skip_completed=not args.rerun,
-            depends=minhash_buckets_executor,
-        )
-
-        minhash_filter_pipeline = [
-                MINHASH_INPUT_READER,
-        ]
+        # Keep a stable final output path even when near-duplicate removal is off.
+        stage = join("3_minhash_deduplication", language)
+        pipeline = [reader]
         if args.tokenizer_path:
-            minhash_filter_pipeline.append(TokensCounter(args.tokenizer_path))
-        minhash_filter_pipeline.extend([
-                MinhashDedupFilter(
-                    input_folder=MINHASH_REMOVE_IDS_PATH,
-                    exclusion_writer=JsonlWriter(
-                        os.path.join(MINHASH_RESULT_PATH, "removed"),
-                        adapter=duplicate_output_adapter,
-                        compression=None
-                    )
-                ),
-                PIIFormatter(),
-                JsonlWriter(
-                    os.path.join(MINHASH_RESULT_PATH, "output"),
-                    adapter=output_adapter,
-                    compression=None
-                )
-        ])
-
-        minhash_filter_executor = LocalPipelineExecutor(
-            pipeline=minhash_filter_pipeline,
-            tasks=args.tasks,
-            workers=args.workers,
-            logging_dir=os.path.join(LOG_PATH, "3_minhash_deduplication", language, "4_filter"),
-            skip_completed=not args.rerun,
-            depends=minhash_cluster_executor,
-        )
-        minhash_filter_executor.run()
+            pipeline.append(TokensCounter(args.tokenizer_path))
+        if args.minhash:
+            pipeline.append(prepare_minhash(args, stage, reader, tokenizer))
+        if args.pii:
+            pipeline.append(PIIFormatter())
+        pipeline.append(JsonlWriter(join(args.output_path, stage, "4_result", "output"), compression=None))
+        run_stage(args, join(stage, "4_filter"), pipeline)
 
 
 if __name__ == "__main__":

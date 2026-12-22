@@ -1,3 +1,4 @@
+import os
 import time
 from copy import deepcopy
 from functools import partial
@@ -24,7 +25,7 @@ class LocalPipelineExecutor(PipelineExecutor):
         logging_dir: where to save logs, stats, etc. Should be parsable into a datatrove.io.DataFolder
         skip_completed: whether to skip tasks that were completed in
             previous runs. default: True
-        start_method: method to use to spawn a multiprocessing Pool (default: "forkserver")
+        start_method: method for the multiprocessing pool (default: "spawn" on Windows, "forkserver" elsewhere)
         local_tasks: how many of the total tasks should be run on this node/machine. -1 for all
         local_rank_offset: the rank of the first task to run on this machine.
             Tasks [local_rank_offset, local_rank_offset + local_tasks] will be run.
@@ -41,7 +42,7 @@ class LocalPipelineExecutor(PipelineExecutor):
         logging_dir: DataFolderLike = None,
         depends: "LocalPipelineExecutor" = None,
         skip_completed: bool = True,
-        start_method: str = "forkserver",
+        start_method: str = "spawn" if os.name == "nt" else "forkserver",
         local_tasks: int = -1,
         local_rank_offset: int = 0,
         randomize_start_duration: int = 0,
