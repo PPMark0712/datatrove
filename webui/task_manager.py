@@ -13,6 +13,11 @@ import signal
 from functools import lru_cache
 from pathlib import Path
 
+if __package__:
+    from .task_progress import task_progress
+else:
+    from task_progress import task_progress
+
 
 WEBUI_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(WEBUI_DIR)
@@ -87,10 +92,14 @@ def validate_dataset_name(name):
     return name
 
 
+def _is_task_id(value):
+    return isinstance(value, str) and value.startswith("task_") and value.isascii() and value[5:].isdigit()
+
+
 class Task:
     def __init__(self, task_id: str = None):
         if task_id:
-            if not task_id.startswith("task_") or not task_id[5:].isdigit():
+            if not _is_task_id(task_id):
                 raise ValueError("无效的任务编号")
             self.task_id = task_id
         else:
@@ -137,10 +146,15 @@ class Task:
             raise
 
     def set_status(self, status: str, step: str = "", detail: str = ""):
-        if status not in ("stopped", "stopping"):
-            check_stopped(self.task_id)
-        info = {"status": status, "step": step, "detail": detail, "timestamp": time.time()}
-        self._write_json(self.status_file, info)
+        with RUN_LOCK:
+            if status not in ("stopped", "stopping"):
+                check_stopped(self.task_id)
+            if not step and status in ("stopping", "stopped", "error"):
+                previous = self.get_status()
+                if previous.get("status") in ("running", "stopping"):
+                    step = previous.get("step", "")
+            info = {"status": status, "step": step, "detail": detail, "timestamp": time.time()}
+            self._write_json(self.status_file, info)
 
     def get_status(self) -> dict:
         if not os.path.exists(self.status_file):
@@ -150,6 +164,9 @@ class Task:
                 return json.load(f)
         except (json.JSONDecodeError, OSError):
             return {"status": "unknown"}
+
+    def get_progress(self, status: dict = None) -> dict:
+        return task_progress(self, self.get_status() if status is None else status)
 
     def save_config(self, config: dict):
         self._write_json(self.config_file, config)
@@ -177,6 +194,9 @@ class Task:
 
     def stop(self):
         with RUN_LOCK:
+            # The worker may finish between rendering the button and receiving its click.
+            if self.get_status().get("status") != "running":
+                return
             run = RUNS.get(self.task_id)
             if not run:
                 self.set_status("stopped", detail="任务已停止")
@@ -395,6 +415,9 @@ def step_calc_fcd(task: Task, config: dict, input_dir: str, workers: int = 8):
                 if not math.isfinite(scores[index]):
                     raise ValueError(f"FCD 分数无效：{source.name} 第 {index + 1} 条")
                 doc.setdefault("metadata", {})["fcd_score"] = scores[index]
+                # Sampling merges top-level fields into metadata, with top-level values taking precedence.
+                if "fcd_score" in doc:
+                    doc["fcd_score"] = scores[index]
                 dest.write(json.dumps(doc, ensure_ascii=False) + "\n")
                 index += 1
         if index != len(scores):
@@ -781,20 +804,30 @@ def plot_score_distribution(scores: list, title: str = "Score Distribution"):
 
 
 def delete_task(task_id: str) -> bool:
-    task_dir = os.path.join(TASKS_DIR, task_id)
-    if not os.path.exists(task_dir):
-        return False
-    shutil.rmtree(task_dir, ignore_errors=True)
-    return True
+    if not _is_task_id(task_id):
+        raise ValueError("无效的任务编号")
+    with RUN_LOCK:
+        task_dir = Path(TASKS_DIR).resolve() / task_id
+        if task_dir.is_symlink() or task_dir.resolve() != task_dir:
+            raise ValueError("无效的任务目录")
+        if not task_dir.is_dir():
+            return False
+        if task_id in RUNS or Task(task_id).get_status().get("status") in ("running", "stopping"):
+            raise ValueError("请先停止任务，再删除")
+        shutil.rmtree(task_dir)
+        return True
 
 
 def list_tasks() -> list:
     tasks = []
-    if not os.path.exists(TASKS_DIR):
+    root = Path(TASKS_DIR).resolve()
+    if not root.is_dir():
         return tasks
-    for tid in sorted(os.listdir(TASKS_DIR)):
-        task_path = os.path.join(TASKS_DIR, tid)
-        if not os.path.isdir(task_path):
+    for tid in sorted(os.listdir(root)):
+        if not _is_task_id(tid):
+            continue
+        task_path = root / tid
+        if task_path.is_symlink() or not task_path.is_dir() or task_path.resolve() != task_path:
             continue
         t = Task(tid)
         status = t.get_status()

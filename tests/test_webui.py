@@ -41,6 +41,52 @@ def test_sampling_can_be_disabled_after_fcd_is_disabled():
     assert handlers.make_config(*values)["steps"] == ["data_clean"]
 
 
+@pytest.mark.parametrize("workers", [None, 0, -1, 1.5, 33])
+def test_worker_count_requires_a_bounded_integer_for_all_runs(workers):
+    from workbench_form import config_fields
+
+    sample = {"steps": ["sample"], "sample": tm.sampling_params("fcd", "hard", 0.5)}
+    for previous in ({}, sample):
+        fields = config_fields(previous)
+        fields["workers"] = workers
+        with pytest.raises(webapp.gr.Error, match="最大工作进程数"):
+            handlers.make_config(*fields.values(), previous=previous)
+
+
+def test_worker_field_and_live_task_progress(task):
+    task.save_config({"steps": ["data_clean", "fcd"], "workers": 32})
+    task.set_status("running", "calc_fcd")
+    state = task.get_status()
+    ui = webapp.build_app()
+    callbacks = {fn.fn.__name__: fn for fn in ui.fns.values() if fn.fn}
+    render = callbacks["render"]
+    rendered = render.fn("", task.task_id, "task", {})
+    controls = dict(zip(render.outputs, rendered, strict=True))
+    number = next(c for c in controls if getattr(c, "elem_id", None) == "worker-count")
+    arrows = [c for c in controls if "worker-arrow" in (getattr(c, "elem_classes", None) or [])]
+    assert isinstance(number, webapp.gr.Number)
+    assert (number.minimum, number.maximum, number.step) == (1, 32, 1)
+    assert controls[number]["value"] == 32
+    assert len(arrows) == 2 and all(not controls[c]["interactive"] for c in [number, *arrows])
+    header = next(c for c in controls if getattr(c, "elem_id", None) == "task-status")
+    assert "第 2 / 2 步 · FCD 评分" in controls[header]
+    assert "<progress" in controls[header] and "value=" not in controls[header]
+
+    folder = Path(task.work_dir) / "fcd/logs/calc_fcd"
+    (folder / "completions").mkdir(parents=True)
+    (folder / "executor.json").write_text('{"tasks": 3}', encoding="utf-8")
+    (folder / "completions/00001").touch()
+    Path(task.log_file).write_text("Scoring documents", encoding="utf-8")
+    poll = callbacks["poll"]
+    updates = dict(zip(poll.outputs, poll.fn(task.task_id, state, {}), strict=True))
+    assert 'max="3" value="1"' in updates[header]
+    assert "已完成 1 / 3 个子任务" in updates[header]
+    assert "Scoring documents" in updates.values()
+    assert updates[number] == webapp.gr.skip()
+    task.set_status("completed")
+    assert "<progress" not in handlers.status_html(task)
+
+
 def test_resume_restores_saved_config_and_preserves_other_drafts(task, monkeypatch):
     task.save_config({"steps": ["data_clean"], "workers": 4})
     task.set_status("stopped")
@@ -410,5 +456,8 @@ def test_launch_sampling_from_scores_and_reconfigure_without_rescoring(task, mon
     assert rerun["steps"] == ["sample"]
     assert rerun["sample"] == tm.sampling_params("fcd", "random", 0.25)
     drafts = {child_id: list(fields.values()), task.task_id: handlers.config_values(task)}
-    remaining = callbacks["remove_task"](child_id, "", drafts)[-1]
+    with pytest.raises(webapp.gr.Error, match="重新确认"):
+        callbacks["remove_task"](task.task_id, "", drafts, child_id)
+    assert Path(task.task_dir).exists() and Path(child.task_dir).exists()
+    remaining = callbacks["remove_task"](child_id, "", drafts, child_id)[-1]
     assert list(remaining) == [task.task_id]

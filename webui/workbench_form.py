@@ -45,6 +45,8 @@ def config_fields(config):
 
 FIELDS = tuple(config_fields({}))
 METHODS = [("CDF", "cdf"), ("Hard", "hard"), ("Random", "random")]
+MAX_WORKERS = 32
+WORKER_HINT = f"最大工作进程数须为 1 到 {MAX_WORKERS} 之间的整数。"
 
 
 def config_values(task=None):
@@ -146,6 +148,8 @@ def config_error(v):
 
 def config_hint(values, sampling=False):
     v = dict(zip(FIELDS, values, strict=True))
+    if not valid_workers(v["workers"]):
+        return WORKER_HINT
     if sampling:
         return "仅使用这次采样任务保存的评分副本，原评分任务不受影响。"
     if error := config_error(v):
@@ -177,12 +181,19 @@ def validate_gpu(v):
         raise gr.Error("当前服务器没有可用的 CUDA GPU，请在 GPU 服务器上运行 CDF-GC")
 
 
+def valid_workers(value):
+    return value is not None and 1 <= value <= MAX_WORKERS and int(value) == value
+
+
 def make_config(*values, previous=None):
     v = dict(zip(FIELDS, values, strict=True))
+    workers = v["workers"]
+    if not valid_workers(workers):
+        raise gr.Error(WORKER_HINT)
     if previous and previous.get("steps") == ["sample"]:
         sample = previous["sample"]
         method = "cdf" if sample["score_source"] == "cdf_gc" else v["method"]
-        return {**previous, "workers": int(v["workers"]), "rerun": True,
+        return {**previous, "workers": int(workers), "rerun": True,
                 "sample": sampling_params(sample["score_source"], method, v["sample_rate"])}
     if error := config_error(v):
         raise gr.Error(error)
@@ -192,7 +203,7 @@ def make_config(*values, previous=None):
     if v["score"] != "none":
         steps.append(v["score"])
     config = {
-        "steps": steps, "languages": v["languages"] or [], "workers": int(v["workers"]), "rerun": True,
+        "steps": steps, "languages": v["languages"] or [], "workers": int(workers), "rerun": True,
         "clean_rules": {key: v[key] for key in CLEAN_RULES},
         "fcd_params": {"freq_scaling_factor": v["freq"], "w_f": v["wf"], "noun_weight": v["noun"]},
         "gc_params": {"score_only": not v["sample"], "sample_rate": v["sample_rate"], "language": "zh",
@@ -210,6 +221,18 @@ def sampling_controls():
         rate = gr.Slider(0.01, 1, value=0.2, step=0.01, label=rate_label("fcd"), min_width=220)
     note = gr.Markdown(sample_description("fcd", "cdf", 0.2), elem_classes="helper")
     return method, rate, note
+
+
+def worker_button(label, delta):
+    button = gr.Button(label, scale=0, min_width=36, elem_classes="worker-arrow")
+    # Use the same input event as typing, including for rapid clicks and per-task drafts.
+    button.click(fn=None, js=f"""() => {{
+        const input = document.querySelector('#worker-count input');
+        if (!input || input.disabled || input.readOnly) return;
+        input.stepUp({delta});
+        input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }}""")
+    return button
 
 
 class WorkbenchForm:
@@ -264,11 +287,27 @@ class WorkbenchForm:
             switch("sample", "评分后立即采样", "关闭时输出全部已评分记录。", level="module", value=False)
             with gr.Column(visible=False) as sections["sampler"]:
                 fields["method"], fields["sample_rate"], self.note = sampling_controls()
-        fields["workers"] = gr.Slider(1, 32, value=4, step=1, label="最大工作进程数", elem_id="worker-count")
+        with gr.Row(elem_id="worker-field"):
+            gr.HTML(f'最大工作进程数 <span class="muted">1–{MAX_WORKERS}</span>', js_on_load="""
+                const field = element.closest('#worker-field');
+                field.addEventListener('wheel', event => {
+                    if (event.target.matches('input:focus')) event.target.blur();
+                }, { passive: true });
+                // Apply the same bounds to typed numbers before Gradio validates the draft.
+                field.addEventListener('input', ({target}) => {
+                    if (!target.matches('input[type=number]')) return;
+                    if (target.validity.rangeUnderflow) target.value = target.min;
+                    if (target.validity.rangeOverflow) target.value = target.max;
+                }, true);
+            """)
+            decrease = worker_button("减少一个工作进程", -1)
+            fields["workers"] = gr.Number(value=4, minimum=1, maximum=MAX_WORKERS, step=1, min_width=52,
+                                          label="最大工作进程数", show_label=False, elem_id="worker-count")
+            increase = worker_button("增加一个工作进程", 1)
         self.feedback = gr.Markdown(config_hint(config_values()), elem_classes="config-feedback", render=False)
         self.inputs = [fields[key] for key in FIELDS]
         self.sections = sections
-        self.outputs = [self.feedback, self.note, *sections.values(), *self.inputs]
+        self.outputs = [self.feedback, self.note, *sections.values(), decrease, increase, *self.inputs]
 
     def updates(self, values, busy=False, sampling=False, restore=False):
         controls = config_controls(values, busy, sampling)
@@ -280,5 +319,7 @@ class WorkbenchForm:
             config_hint(values, sampling),
             sample_description(v["score"], v["method"], v["sample_rate"]),
             *(gr.update(visible=visibility[key]) for key in self.sections),
+            gr.update(interactive=not busy and v["workers"] != 1),
+            gr.update(interactive=not busy and v["workers"] != MAX_WORKERS),
             *controls,
         ]

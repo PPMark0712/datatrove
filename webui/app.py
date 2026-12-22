@@ -57,6 +57,7 @@ def build_app():
         current_mode = gr.State("idle")
         last_status = gr.State(None)
         drafts = gr.State({})
+        delete_target = gr.State("")
         gr.HTML(brand(APP_TITLE), elem_id="brand")
         with gr.Row(elem_id="workspace", equal_height=False):
             with gr.Column(scale=0, min_width=270, elem_id="sidebar"):
@@ -89,7 +90,7 @@ def build_app():
                     dataset_preview = Preview("dataset")
                 with gr.Column(visible=False) as task_panel:
                     with gr.Row(elem_classes="task-heading"):
-                        task_status = gr.HTML()
+                        task_status = gr.HTML(elem_id="task-status", min_width=0)
                         refresh_task = gr.Button("刷新状态", size="sm", scale=0, min_width=86)
                     with gr.Tabs(elem_classes="task-tabs") as task_tabs:
                         with gr.Tab("配置与运行", id="config", render_children=True):
@@ -179,7 +180,7 @@ def build_app():
         ]
         view_outputs = [
             datasets, tasks, create_task, idle_panel, dataset_panel, task_panel, dataset_header, dataset_new_name,
-            task_new_name, task_input_info, download_file, score_plot, delete_dialog, save_dialog,
+            task_new_name, task_input_info, download_file, score_plot, delete_dialog, delete_target, save_dialog,
             dataset_preview.section, *dataset_preview.outputs, *task_outputs,
         ]
 
@@ -199,7 +200,7 @@ def build_app():
             heading = (f'<h3>从评分结果采样</h3><p class="muted">使用采样前的 {score_count:,} 条已评分文档。'
                        '新任务独立保存，原结果保持不变。</p>') if kind else ""
             return [
-                status_html(task) if task else "", task.get_log() if task else "", summary,
+                status_html(task, state) if task else "", task.get_log() if task else "", summary,
                 gr.update(value=statistics_table(stats), visible=done),
                 gr.update(value="开始处理" if status == "created" else "重新运行",
                           interactive=bool(task) and not busy, visible=not busy),
@@ -245,7 +246,7 @@ def build_app():
                 gr.update(visible=mode == "idle"), gr.update(visible=mode == "dataset"),
                 gr.update(visible=mode == "task"), header, ds,
                 task.get_display_name() if task else "", info,
-                gr.update(value=None, visible=False), None, gr.update(visible=False), gr.update(visible=False),
+                gr.update(value=None, visible=False), None, gr.update(visible=False), "", gr.update(visible=False),
                 *dataset_preview.reset(), *task_view(task, state, task_drafts, restore=True),
             ]
 
@@ -334,18 +335,24 @@ def build_app():
             return status_html(Task(tid)), gr.update(choices=task_choices(), value=tid), name.strip()
 
         rename_job.click(rename_task, [current_task, task_new_name], [task_status, tasks, task_new_name])
-        delete_job.click(lambda: gr.update(visible=True), outputs=delete_dialog)
-        cancel_delete.click(lambda: gr.update(visible=False), outputs=delete_dialog)
+        delete_job.click(lambda tid: (gr.update(visible=True), tid), current_task, [delete_dialog, delete_target],
+                         concurrency_id="view-state")
+        cancel_delete.click(lambda: (gr.update(visible=False), ""), outputs=[delete_dialog, delete_target],
+                            concurrency_id="view-state")
 
-        def remove_task(tid, ds, task_drafts):
-            if Task(tid).get_status().get("status") in ("running", "stopping"):
-                raise gr.Error("请先停止任务，再删除")
-            delete_task(tid)
+        def remove_task(tid, ds, task_drafts, target):
+            if not tid or tid != target:
+                raise gr.Error("当前任务已切换，请重新确认要删除的任务")
+            try:
+                if not delete_task(tid):
+                    raise gr.Error("该任务已不存在，请刷新列表")
+            except (ValueError, OSError) as exc:
+                raise gr.Error(str(exc)) from exc
             # The next task can reuse this ID, including a new sampling task.
             remaining = {key: value for key, value in task_drafts.items() if key != tid}
             return ds, "", "dataset" if ds else "idle", remaining
 
-        show_view(confirm_delete.click(remove_task, [current_task, current_dataset, drafts],
+        show_view(confirm_delete.click(remove_task, [current_task, current_dataset, drafts, delete_target],
                                        [*selection, drafts], concurrency_id="view-state"))
 
         def start_task(tid, acknowledged, *values):
@@ -359,7 +366,7 @@ def build_app():
                 run_pipeline_async(task, config, config["workers"])
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
-            gr.Info("任务已启动，可在运行日志中查看进度")
+            gr.Info("任务已启动")
 
         show_view(start.click(start_task, [current_task, rerun_ack, *form.inputs],
                               concurrency_id="view-state"))
@@ -414,6 +421,8 @@ def build_app():
                 changes = [gr.skip() for _ in poll_outputs]
                 changes[0] = choices
                 if task and state.get("status") in ("running", "stopping"):
+                    # Individual executor tasks finish without changing the pipeline status.
+                    changes[poll_outputs.index(task_status)] = status_html(task, state)
                     changes[poll_outputs.index(logs)] = task.get_log()
                 return changes
             completed = state.get("status") == "completed" and previous and previous.get("status") in ("running", "stopping")

@@ -16,8 +16,8 @@ STATUS_NAMES = {
     "completed": "已完成", "error": "失败", "stopped": "已停止", "unknown": "未知",
 }
 STEP_NAMES = {
-    "split": "输入分片", "data_clean": "数据清洗", "calc_fcd": "FCD 打分",
-    "calc_cdf_gc": "CDF-GC 筛选", "sample": "采样", "merge_output": "整理结果",
+    "split": "输入分片", "data_clean": "数据清洗", "calc_fcd": "FCD 评分",
+    "calc_cdf_gc": "CDF-GC 评分", "sample": "采样", "merge_output": "整理结果",
 }
 
 
@@ -42,18 +42,44 @@ def row_count(paths):
     return count_jsonl_rows(paths)
 
 
-def status_html(task):
-    status = task.get_status()
+def progress_html(progress):
+    step = STEP_NAMES.get(progress["step"], "准备任务")
+    labels = []
+    if progress["index"] and progress["count"] > 1:
+        labels.append(f'第 {progress["index"]} / {progress["count"]} 步')
+    labels.append(step)
+    if progress["stage"]:
+        labels.append(progress["stage"])
+    caption = escape(" · ".join(labels))
+    done, total = progress["done"], progress["total"]
+    counter = f"已完成 {done:,} / {total:,} 个子任务" if total else ""
+    # The executor publishes its task count after initialization. Until then the
+    # native progress element has no value, so it announces no false percentage.
+    attrs = f'max="{total}" value="{done}"' if total else ""
+    return (
+        '<div class="task-progress"><div class="progress-caption">'
+        f'<span>{caption}</span><span>{counter}</span></div>'
+        f'<progress aria-label="{caption}" {attrs}></progress></div>'
+    )
+
+
+def status_html(task, status=None):
+    status = task.get_status() if status is None else status
     state = status.get("status", "unknown")
     step = STEP_NAMES.get(status.get("step"), status.get("step", ""))
     detail = status.get("detail", "")
+    progress = ""
+    if state in ("running", "stopping"):
+        progress = progress_html(task.get_progress(status))
+        step = detail = ""
     if detail == "Pipeline finished successfully":
         detail = "处理完成，可预览或导出结果"
     return (
         f'<div class="status-line"><strong>{escape(task.get_display_name())}</strong>'
         f'<span class="badge badge-{escape(state)}">'
         f'{STATUS_NAMES.get(state, escape(state))}</span>'
-        f'<span>{escape(step)}</span></div>'
+        + (f'<span>{escape(step)}</span>' if step else "")
+        + "</div>" + progress
         + (f'<div class="muted">{escape(detail)}</div>' if detail else "")
     )
 
@@ -74,7 +100,7 @@ def result_view(task):
     if state != "completed":
         messages = {
             "created": "尚未运行。请在「配置与运行」中设置处理步骤并开始处理。",
-            "running": "任务正在运行，完成后将自动显示结果。可在「运行日志」中查看进度。",
+            "running": "处理完成后将自动显示结果。可在「运行日志」中查看详情。",
             "stopping": "正在停止任务，结果尚未生成。",
             "stopped": "任务已停止，尚无完整结果。可继续运行，或修改配置后重新运行。",
             "error": "任务未完成，请查看「运行日志」中的错误原因，修正后继续或重新运行。",

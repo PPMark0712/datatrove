@@ -58,6 +58,74 @@ def test_config_replacement_keeps_last_complete_file_on_failure(scored):
     assert not list(Path(scored.task_dir).glob("*.tmp"))
 
 
+def test_task_listing_and_deletion_ignore_unrelated_paths(task, monkeypatch):
+    root = Path(tm.TASKS_DIR)
+    for name in (".ipynb_checkpoints", "backup", "task_", "task_1.old"):
+        (root / name).mkdir()
+    (root / "task_2").touch()
+    assert [item["task_id"] for item in tm.list_tasks()] == [task.task_id]
+    with monkeypatch.context() as context:
+        context.setattr(tm.shutil, "rmtree", lambda *args, **kwargs: pytest.fail("unexpected deletion"))
+        for invalid in (None, "", ".", "..", "backup", "task_", "task_1.old", "task_1/input"):
+            with pytest.raises(ValueError, match="任务编号"):
+                tm.delete_task(invalid)
+        assert not tm.delete_task("task_2")
+        assert not tm.delete_task("task_3")
+    assert tm.delete_task(task.task_id)
+    assert not tm.delete_task(task.task_id)
+    assert (root / "backup").is_dir()
+
+
+def test_delete_rejects_redirected_task_directory(task, monkeypatch):
+    # Simulate a junction on systems where creating links requires elevated privileges.
+    task_path = Path(task.task_dir).resolve()
+    resolve = Path.resolve
+    with monkeypatch.context() as context:
+        context.setattr(Path, "resolve", lambda path: task_path.parent if path == task_path else resolve(path))
+        context.setattr(tm.shutil, "rmtree", lambda *args, **kwargs: pytest.fail("unexpected deletion"))
+        assert not tm.list_tasks()
+        with pytest.raises(ValueError, match="任务目录"):
+            tm.delete_task(task.task_id)
+
+
+def test_delete_rechecks_run_and_status(task, monkeypatch):
+    for state in ("running", "stopping"):
+        task.set_status(state)
+        with pytest.raises(ValueError, match="停止任务"):
+            tm.delete_task(task.task_id)
+    task.set_status("completed")
+    monkeypatch.setitem(tm.RUNS, task.task_id, {})
+    with pytest.raises(ValueError, match="停止任务"):
+        tm.delete_task(task.task_id)
+    assert task.get_status()["status"] == "completed"
+
+
+def test_new_fcd_scores_supersede_old_top_level_values_during_sampling(task, monkeypatch):
+    rows = [
+        {"text": "first", "fcd_score": 99, "metadata": {"source": "old", "fcd_score": 42}},
+        {"text": "second"},
+    ]
+    write_rows(Path(task.input_dir) / "raw.jsonl", rows)
+    task.save_config({"steps": ["fcd"]})
+    root = Path(task.work_dir) / "fcd"
+    (root / "fcd_score").mkdir(parents=True)
+    (root / "fcd_score/00000.json").write_text("[0.9, 0.1]", encoding="utf-8")
+    with monkeypatch.context() as context:
+        context.setattr(tm, "run_script", lambda *args: 0)
+        assert tm.step_calc_fcd(task, {}, task.input_dir)[0]
+    task.set_status("completed")
+    annotated = read_rows(root / "annotated")
+    assert annotated[0]["fcd_score"] == annotated[0]["metadata"]["fcd_score"] == 0.9
+    assert "fcd_score" not in annotated[1]
+    assert read_rows(task.input_dir) == rows
+    sample = tm.create_sampling_task(task, "hard", 0.5)
+    tm.run_pipeline(sample, sample.load_config(), workers=1)
+    assert sample.get_status()["status"] == "completed", sample.get_log()
+    selected, = read_rows(sample.output_dir)
+    assert selected["metadata"]["source"] == "old"
+    assert selected["metadata"]["fcd_score"] == 0.9
+
+
 def test_sample_runs_on_original_shards_after_parent_deletion(scored, monkeypatch):
     monkeypatch.setattr(tm, "MAX_ROWS_PER_FILE", 2)
     assert tm.sampling_source(scored) == "fcd"

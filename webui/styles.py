@@ -157,6 +157,26 @@ footer { display: none !important; }
 .status-line { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--dim); font-size: 13px; }
 .status-line strong { font-size: 22px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
 .status-line + .muted { margin-top: 3px; }
+.task-progress { max-width: 640px; margin-top: 8px; }
+.progress-caption {
+    display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px;
+    margin-bottom: 6px; color: var(--dim); font: 13px/1.5 var(--ui); font-variant-numeric: tabular-nums;
+}
+.progress-caption span:last-child { white-space: nowrap; }
+.task-progress progress {
+    appearance: none; display: block; width: 100%; height: 5px; overflow: hidden;
+    border: none; border-radius: 5px; background: var(--line); accent-color: var(--ring);
+}
+.task-progress progress::-webkit-progress-bar { background: transparent; }
+.task-progress progress::-webkit-progress-value { background: var(--ring); border-radius: 5px; }
+.task-progress progress::-moz-progress-bar { background: var(--ring); border-radius: 5px; }
+.task-progress progress:indeterminate {
+    background: linear-gradient(100deg, var(--line) 34%, var(--stroke), var(--line) 66%) 100% 0 / 300% 100%;
+}
+@media (prefers-reduced-motion: no-preference) {
+    .task-progress progress:indeterminate { animation: waiting-for-tasks 2.5s linear infinite; }
+}
+@keyframes waiting-for-tasks { to { background-position: 0 0; } }
 .badge { padding: 3px 10px; border-radius: 16px; font-size: 12px; background: var(--line); color: var(--dim); }
 .badge-running, .badge-stopping { background: #fff1d7; color: #8a520e; }
 .badge-completed { background: #daf2e9; color: #10634e; }
@@ -228,7 +248,34 @@ footer { display: none !important; }
 #score-form { margin-top: 6px; padding-top: 18px; border-top: 1px solid var(--line); }
 #score-choice label { min-height: 42px; box-sizing: border-box; }
 #score-choice label input, #language-options label input { flex: none; }
-#worker-count { padding: 14px 0 0 !important; border-top: 1px solid var(--line) !important; }
+#worker-field {
+    padding-top: 14px; border-top: 1px solid var(--line); gap: 0 !important;
+    flex-wrap: nowrap !important; align-items: center !important;
+}
+#worker-field > :first-child { flex: 0 1 auto !important; margin-right: 18px; font-size: 14px; }
+#worker-field .muted { display: inline-block; margin-left: 6px; font-variant-numeric: tabular-nums; }
+#worker-field > .form { flex: 0 0 60px !important; min-width: 0 !important; }
+#worker-count { padding: 0 !important; border: 0 !important; }
+#worker-count input {
+    appearance: textfield; -moz-appearance: textfield; border: 1px solid var(--line) !important;
+    border-radius: 0; text-align: center; height: 36px; padding: 0; font: 500 15px var(--ui);
+    background: var(--surface); color: var(--ink);
+}
+#worker-count input::-webkit-inner-spin-button, #worker-count input::-webkit-outer-spin-button { appearance: none; }
+#worker-count input:focus-visible { outline-offset: -2px !important; }
+#worker-field button.worker-arrow {
+    flex: 0 0 36px !important; min-height: 36px !important; padding: 0; font-size: 0;
+    display: grid; place-content: center; border-radius: 8px 0 0 8px; border-right: 0;
+    background: var(--subtle); color: var(--dim);
+}
+#worker-field button.worker-arrow:last-child { border-radius: 0 8px 8px 0; border: 1px solid var(--line); border-left: 0; }
+#worker-field .worker-arrow::after {
+    content: ""; width: 7px; height: 7px; border: solid currentColor; border-width: 0 2px 2px 0;
+    transform: translateY(-2px) rotate(45deg);
+}
+#worker-field .worker-arrow:last-child::after { transform: translateY(2px) rotate(225deg); }
+#worker-field button.worker-arrow:hover:not(:disabled) { color: var(--accent); background: var(--tint); }
+#worker-field button.worker-arrow:disabled { cursor: default; color: var(--line); }
 .config-feedback p { font-size: 13px; }
 .task-tabs .tabitem > .column:has(.run-actions) { gap: 12px; }
 .run-actions { justify-content: flex-end; align-items: center !important; }
@@ -361,6 +408,7 @@ footer { display: none !important; }
     .task-tabs .tab-container button { font-size: 13px; padding: 12px 8px; height: 40px; }
     .rule-card, #resample, #cleaning-audit { padding: 12px; }
     .status-line strong { font-size: 18px; }
+    #worker-field > :first-child { margin-right: 8px; }
     .result-metrics { gap: 8px; }
     .run-actions .config-feedback { flex-basis: 100% !important; }
     .run-actions button, .export-actions button, .dialog-actions button { min-width: 100px !important; flex: 1 !important; }
