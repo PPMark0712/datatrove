@@ -89,12 +89,21 @@ def verify(root, source):
         assert archived == expected
 
     figure = tm.plot_score_distribution(scores, "FCD test data")
-    counts, edges = np.histogram(scores, bins=100)
-    density = counts / counts.sum() / np.diff(edges)
     pdf, cdf = figure.axes[0].lines[0], figure.axes[1].lines[0]
-    assert np.allclose(pdf.get_ydata(), density)
-    assert np.isclose(np.sum(pdf.get_ydata() * np.diff(edges)), 1)
-    assert np.allclose(cdf.get_ydata(), np.r_[0, np.cumsum(counts) / counts.sum()])
+    if min(scores) == max(scores):
+        np.testing.assert_allclose(pdf.get_xdata(), [scores[0]])
+        np.testing.assert_allclose(cdf.get_xdata(), [0, scores[0], scores[0], 1])
+        np.testing.assert_allclose(cdf.get_ydata(), [0, 0, 1, 1])
+    else:
+        counts, edges = np.histogram(scores, bins=100)
+        density = counts / counts.sum() / np.diff(edges)
+        np.testing.assert_allclose(pdf.get_xdata(), (edges[1:] + edges[:-1]) / 2)
+        np.testing.assert_allclose(cdf.get_xdata(), edges)
+        for ax in figure.axes:
+            np.testing.assert_allclose(ax.get_xlim(), [min(scores), max(scores)])
+        assert np.allclose(pdf.get_ydata(), density)
+        assert np.isclose(np.sum(pdf.get_ydata() * np.diff(edges)), 1)
+        assert np.allclose(cdf.get_ydata(), np.r_[0, np.cumsum(counts) / counts.sum()])
     figure.savefig(root / "fcd_distribution.png")
     import matplotlib.pyplot as plt
     plt.close(figure)
@@ -103,7 +112,7 @@ def verify(root, source):
               "mean": float(np.mean(scores)), "std": float(np.std(scores)),
               "median": float(np.median(scores)), "minimum": min(scores), "maximum": max(scores),
               "checks": ["score alignment", "repeatability", "Hard top half", "staged sampling", "UI statistics",
-                         "preview metadata", "ZIP contents", "100-bin PDF/CDF"]}
+                         "preview metadata", "ZIP contents", "score axes and distribution"]}
     (root / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return report

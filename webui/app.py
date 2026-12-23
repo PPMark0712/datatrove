@@ -117,10 +117,10 @@ def build_app():
                             with gr.Accordion("分数分布", open=False, visible=False) as score_section:
                                 score_type = gr.Dropdown(
                                     [("FCD", "fcd"), ("GC · 综合分数", "gc:score"), ("GC · 词性熵", "gc:pos_ent"),
-                                     ("GC · 成分熵", "gc:con_ent"), ("GC · 依存熵", "gc:dep_ent"),
+                                     ("GC · 实词熵", "gc:con_ent"), ("GC · 依存熵", "gc:dep_ent"),
                                      ("GC · 依存树高度", "gc:avg_dep_height"), ("GC · 依存距离", "gc:avg_dep_dis")],
                                     value="fcd", label="分数类型")
-                                gr.Markdown("基于采样前的全部分数，左图为概率密度，右图为累计比例。", elem_classes="helper")
+                                gr.Markdown("横轴为采样前的分数。左图展示分数分布，右图展示文档累计占比。", elem_classes="helper")
                                 plot = gr.Button("绘制分布")
                                 score_plot = gr.Plot(show_label=False)
                             with gr.Column(visible=False, elem_id="resample") as sample_section:

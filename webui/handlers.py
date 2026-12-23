@@ -153,6 +153,14 @@ def result_view(task):
     return summary, stats, output
 
 
+SCORE_TITLES = {
+    "fcd": "FCD Score", "gc:score": "GC Score",
+    "gc:pos_ent": "Normalized POS Entropy", "gc:con_ent": "Normalized Content Word Entropy",
+    "gc:dep_ent": "Normalized Dependency Entropy", "gc:avg_dep_height": "Normalized Tree Height",
+    "gc:avg_dep_dis": "Normalized Dependency Distance",
+}
+
+
 def plot_scores(task_id, score_type):
     if not task_id:
         raise gr.Error("请先选择任务")
@@ -160,7 +168,7 @@ def plot_scores(task_id, score_type):
     if not values:
         raise gr.Error("该任务没有此类分数，请先运行相应打分步骤")
     try:
-        fig = plot_score_distribution(values, f"{score_type.upper()} Score")
+        fig = plot_score_distribution(values, SCORE_TITLES[score_type])
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
     # Gradio serializes the figure object; pyplot need not retain it globally.

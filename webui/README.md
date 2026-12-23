@@ -75,6 +75,8 @@ python webui/app.py
 
 ## 毕业设计演示
 
+中文财经与英文 MMedC 的分步演示见[录屏验收清单与分镜](RECORDING.md)。分数图横轴显示实际分数，GC 分量显示归一化值。全部文档同分时，左图直接标注该分数，右图在该点跳至 1。
+
 当前本地仅保留一个原始测试数据集和一个已完成的英文清洗、FCD、Hard 50% 演示任务。配置、实际结果与复核步骤见 [DEMO.md](DEMO.md)；历史联调证据见 [VERIFICATION.md](VERIFICATION.md)。
 
 ## 文件位置

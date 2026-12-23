@@ -770,31 +770,40 @@ def plot_score_distribution(scores: list, title: str = "Score Distribution"):
         raise ValueError("分数中存在无效数值，请检查打分结果")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
 
-    counts, edges = np.histogram(scores, bins=100)
-    probability = counts / counts.sum()
-    density = probability / np.diff(edges)
-    centers = (edges[:-1] + edges[1:]) / 2
+    lo, hi = scores.min(), scores.max()
+    if lo == hi:
+        # A point mass has no continuous density. NumPy's automatic +/-0.5
+        # histogram range would also suggest negative scores for an all-zero set.
+        value = lo
+        lo, hi = min(0, value), max(1, value)
+        ax1.vlines(value, 0, 1, color="#11766c", linewidth=3)
+        ax1.plot([value], [1], "o", color="#11766c", clip_on=False)
+        ax1.text(.5, .65, f"All scores = {value:.10g}", ha="center", transform=ax1.transAxes,
+                 bbox={"facecolor": "white", "edgecolor": "none"})
+        ax2.plot([lo, value, value, hi], [0, 0, 1, 1], color="#35618a", linewidth=2, clip_on=False)
+        ax1.set_ylabel("Probability")
+        left, right = "Point mass", "CDF"
+    else:
+        counts, edges = np.histogram(scores, bins=100)
+        density = counts / counts.sum() / np.diff(edges)
+        centers = (edges[:-1] + edges[1:]) / 2
+        ax1.plot(centers, density, color="#11766c", linewidth=1.6)
+        ax2.plot(edges, np.r_[0, np.cumsum(counts) / counts.sum()], color="#35618a", linewidth=1.6)
+        ax1.set_ylabel("Density")
+        left, right = "PDF (100 bins)", "CDF (100 bins)"
 
-    ax1.plot(centers, density, color="#11766c", linewidth=1.6)
-    ax1.set_xlabel("Score", fontsize=10)
-    ax1.set_ylabel("Density", fontsize=10)
-    ax1.set_title(f"{title} — PDF (100 bins)", fontsize=11, fontweight="bold")
-    ax1.set_xlim(edges[0], edges[-1])
     ax1.set_ylim(bottom=0)
-    ax1.grid(True, alpha=0.2)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
-
-    cdf = np.cumsum(counts) / counts.sum()
-    ax2.plot(edges, np.r_[0, cdf], color="#35618a", linewidth=1.6)
-    ax2.set_xlabel("Score", fontsize=10)
-    ax2.set_ylabel("CDF", fontsize=10)
-    ax2.set_title(f"{title} — CDF (100 bins)", fontsize=11, fontweight="bold")
-    ax2.set_xlim(edges[0], edges[-1])
+    ax2.set_ylabel("CDF")
     ax2.set_ylim(0, 1.05)
-    ax2.grid(True, alpha=0.2)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
+    for ax, kind in ((ax1, left), (ax2, right)):
+        ax.set_title(f"{title} — {kind}", fontsize=11, fontweight="bold")
+        ax.set_xlabel("Score")
+        ax.set_xlim(lo, hi)
+        ax.ticklabel_format(axis="x", style="plain", useOffset=False)
+        ax.locator_params(axis="x", nbins=4 if hi - lo < .001 else 6)
+        ax.grid(True, alpha=0.2)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
 
     stats_text = (f"n = {len(scores):,}       Mean = {scores.mean():.4f}       "
                   f"Median = {np.median(scores):.4f}       Std = {scores.std():.4f}")

@@ -31,6 +31,41 @@ def task(tmp_path, monkeypatch):
     tm._count_rows.cache_clear()
 
 
+@pytest.mark.parametrize("score", [0.0, 0.45, 1.0])
+def test_constant_scores_show_the_actual_value_and_cdf_jump(score):
+    fig = tm.plot_score_distribution([score] * 3)
+    import matplotlib.pyplot as plt
+
+    try:
+        mass, cdf = fig.axes
+        assert mass.get_xlim() == cdf.get_xlim() == (0, 1)
+        assert list(mass.lines[0].get_xdata()) == [score]
+        assert list(cdf.lines[0].get_xdata()) == [0, score, score, 1]
+        assert list(cdf.lines[0].get_ydata()) == [0, 0, 1, 1]
+    finally:
+        plt.close(fig)
+
+
+def test_narrow_score_axes_show_absolute_values():
+    import numpy as np
+
+    scores = [0.5432101, 0.5432102]
+    fig = tm.plot_score_distribution(scores)
+    import matplotlib.pyplot as plt
+
+    try:
+        fig.canvas.draw()
+        edges = np.linspace(*scores, 101)
+        pdf, cdf = fig.axes
+        np.testing.assert_allclose(pdf.lines[0].get_xdata(), (edges[:-1] + edges[1:]) / 2, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(cdf.lines[0].get_xdata(), edges, rtol=0, atol=1e-15)
+        for ax in fig.axes:
+            assert not ax.xaxis.get_offset_text().get_text()
+            assert all(t.get_text().startswith("0.54321") for t in ax.get_xticklabels())
+    finally:
+        plt.close(fig)
+
+
 def test_sampling_can_be_disabled_after_fcd_is_disabled():
     values = handlers.config_values()
     values[12] = True
