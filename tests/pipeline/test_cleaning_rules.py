@@ -3,12 +3,16 @@
 import json
 from collections import deque
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from datatrove.pipeline.filters import LanguageFilter
 from datatrove.utils.lid import FT176LID
 from scripts.data_clean import data_cleaning as cleaning
+from scripts.data_clean import language_filter, minhash, quality_filter
+from webui.clean_steps import run_cleaning
 
 
 FINAL = "3_minhash_deduplication/*/4_result/output/*.jsonl"
@@ -23,7 +27,7 @@ def records(root, pattern=FINAL):
 
 
 @pytest.fixture
-def run_clean(tmp_path, monkeypatch):
+def inline_executors(monkeypatch):
     # Keep real operators and rank sharding, without creating a pool per stage.
     def inline_stage(args, stage, pipeline, tasks=None):
         world_size = tasks or args.tasks
@@ -35,6 +39,10 @@ def run_clean(tmp_path, monkeypatch):
                 deque(stream, maxlen=0)
 
     monkeypatch.setattr(cleaning, "run_stage", inline_stage)
+
+
+@pytest.fixture
+def run_clean(tmp_path, inline_executors):
     source, output = tmp_path / "input", tmp_path / "output"
     source.mkdir()
 
@@ -140,3 +148,79 @@ def test_minhash_without_language_or_quality_filter(run_clean):
     assert all("language" not in row["metadata"] for row in records(root))
     [duplicate] = records(root, "3_minhash_deduplication/*/4_result/removed/*.jsonl")
     assert duplicate["metadata"]["filter_reason"] == "minhash_duplicate"
+
+
+def test_disabled_atomic_rules_round_trip_without_running_language_id(tmp_path, inline_executors, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("all language checks are disabled")
+
+    monkeypatch.setattr(cleaning, "AuditedLanguageFilter", unexpected)
+    source, output = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    row = {"id": "a", "text": "No punctuation", "metadata": {"language": "en", "token_count": 2}}
+    (source / "data.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    common = ["--output_path", str(output), "--tasks", "1", "--workers", "1"]
+    language_filter.main([*common, "--input_path", str(source), "--no-language-match", "--no-language-score"])
+    quality_filter.main([
+        *common, "--input_path", str(output / "1_language_filter/output"), "--input_layout", "language",
+        "--no-gopher-repetition", "--no-gopher-quality", "--no-fineweb-quality",
+    ])
+    minhash.main([
+        *common, "--input_path", str(output / "2_quality_filter"), "--input_layout", "quality", "--no-minhash",
+    ])
+    [retained] = records(output)
+    assert retained["id"] == row["id"] and retained["text"] == row["text"]
+    assert retained["metadata"]["token_count"] == 2
+    assert "language_score" not in retained["metadata"]
+
+
+@pytest.mark.parametrize(
+    "rules,expected_stages,expected_ids",
+    [
+        ({}, ["language_filter", "quality_filter", "minhash"], {"kept"}),
+        ({"language_filter": False}, ["quality_filter", "minhash"], {"kept", "foreign"}),
+        ({"quality_filter": False}, ["language_filter", "minhash"], {"kept", "short"}),
+        ({"quality_filter": False, "minhash": False}, ["language_filter"], {"kept", "duplicate", "short"}),
+        ({"minhash": False}, ["language_filter", "quality_filter"], {"kept", "duplicate"}),
+        ({"language_filter": False, "quality_filter": False}, ["minhash"], {"kept", "foreign", "short"}),
+    ],
+)
+def test_workbench_composes_only_selected_stages(
+    tmp_path, inline_executors, monkeypatch, rules, expected_stages, expected_ids
+):
+    def predict(self, doc):
+        return ("es" if doc.id == "foreign" else "en", 0.9), {}
+
+    monkeypatch.setattr(LanguageFilter, "_requires_dependencies", [])
+    monkeypatch.setattr(FT176LID, "predict", predict)
+    source, output = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    text = "The hot air balloon landed in a field."
+    rows = {"kept": text, "duplicate": text, "foreign": "This sentence is in a different group.", "short": "Truncated"}
+    with (source / "data.jsonl").open("w", encoding="utf-8") as file:
+        for key, value in rows.items():
+            print(json.dumps({"id": key, "text": value}), file=file)
+
+    stages = []
+    task = SimpleNamespace(log_file=None, set_status=lambda status, step: stages.append(step))
+    commands = {"language_filter": language_filter, "quality_filter": quality_filter, "minhash": minhash}
+
+    def run_script(cmd, log_file):
+        name = Path(cmd[1]).stem
+        assert name == stages[-1]
+        commands[name].main(cmd[2:])
+        return 0
+
+    config = {
+        "languages": ["en"],
+        "clean_rules": {"gopher_repetition": False, "gopher_quality": False, "pii": False, **rules},
+    }
+    assert run_cleaning(task, config, source, output, 1, 1, run_script)
+    assert stages == expected_stages
+    assert {row["id"] for row in records(output)} == expected_ids
+    if "language_filter" in stages:
+        [excluded] = records(output, "1_language_filter/removed/*/*.jsonl")
+        assert excluded["id"] == "foreign"
+    if "quality_filter" in stages:
+        [excluded] = records(output, "2_quality_filter/*/removed/*/*/*.jsonl")
+        assert excluded["id"] == "short"

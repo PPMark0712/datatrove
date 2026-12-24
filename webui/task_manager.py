@@ -10,12 +10,17 @@ import time
 import zipfile
 import sys
 import signal
-from functools import lru_cache
 from pathlib import Path
 
 if __package__:
+    from .clean_steps import CLEAN_RULES as CLEAN_RULES, run_cleaning
+    from .record_stats import folder_stats, metadata, record_stats, score_value
+    from .sampling import SCORES, gpu_selection, sampling_folder, sampling_params, score_folder, source_stats, validated_sample
     from .task_progress import task_progress
 else:
+    from clean_steps import CLEAN_RULES as CLEAN_RULES, run_cleaning
+    from record_stats import folder_stats, metadata, record_stats, score_value
+    from sampling import SCORES, gpu_selection, sampling_folder, sampling_params, score_folder, source_stats, validated_sample
     from task_progress import task_progress
 
 
@@ -28,32 +33,12 @@ os.makedirs(TASKS_DIR, exist_ok=True)
 os.makedirs(WORKSPACE_DIR, exist_ok=True)
 
 MAX_ROWS_PER_FILE = 5000
-CLEAN_RULES = (
-    "language_filter", "language_match", "language_score",
-    "quality_filter", "gopher_repetition", "gopher_quality", "fineweb_quality",
-    "minhash", "pii",
-)
 RUN_LOCK = threading.RLock()
 RUNS = {}
 
 
-@lru_cache(maxsize=128)
-def _count_rows(files):
-    total = 0
-    for path, mtime_ns, size in files:
-        with open(path, encoding="utf-8", errors="replace") as source:
-            total += sum(bool(line.strip()) for line in source)
-    return total
-
-
 def count_jsonl_rows(paths):
-    """Reuse counts until a file's size or modification time changes."""
-    files = []
-    for path in paths:
-        path = Path(path).resolve()
-        info = path.stat()
-        files.append((str(path), info.st_mtime_ns, info.st_size))
-    return _count_rows(tuple(sorted(files)))
+    return record_stats(paths).docs
 
 
 def terminate_process_tree(proc, force=False):
@@ -344,23 +329,7 @@ def step_data_clean(task: Task, config: dict, workers: int = 8):
     input_dir = get_split_input_dir(task)
     output_dir = os.path.join(task.work_dir, "data_clean")
     n_tasks, n_workers = count_tasks_and_workers(input_dir, workers)
-    languages = config.get("languages", ["zh"])
-    rules = config.get("clean_rules", {})
-    if rules.get("language_filter", True) and rules.get("language_match", True) and not languages:
-        raise ValueError("请选择至少一种保留语言")
-    cmd = [
-        "python", os.path.join(SCRIPTS_DIR, "data_clean", "data_cleaning.py"),
-        "--input_path", input_dir,
-        "--output_path", output_dir,
-        "--tasks", str(n_tasks),
-        "--workers", str(n_workers),
-    ]
-    if languages:
-        cmd.extend(["--languages", *languages])
-    cmd.extend(f"--no-{key.replace('_', '-')}" for key in CLEAN_RULES if not rules.get(key, True))
-    ret = run_script(cmd, task.log_file)
-    if ret != 0:
-        task.set_status("error", "data_clean", f"Data cleaning failed with exit code {ret}")
+    if not run_cleaning(task, config, input_dir, output_dir, n_tasks, n_workers, run_script):
         return False, input_dir
     # Include all groups when language matching is off. Exclusion files and
     # intermediate stages must never be used, even when no records survive.
@@ -370,8 +339,22 @@ def step_data_clean(task: Task, config: dict, workers: int = 8):
     groups = Path(output_dir) / "3_minhash_deduplication"
     for path in sorted(groups.glob("*/4_result/output/*.jsonl")):
         shutil.copy2(path, Path(final_output) / f"{path.parents[2].name}_{path.name}")
-    task.set_status("running", "data_clean", "Data cleaning done")
     return True, final_output
+
+
+def step_count_tokens(task: Task, config: dict, input_dir: str, workers: int):
+    task.set_status("running", "count_tokens")
+    output = Path(task.work_dir) / "tokens"
+    n_tasks, n_workers = count_tasks_and_workers(input_dir, workers)
+    cmd = [
+        "python", os.path.join(SCRIPTS_DIR, "calc_score", "count_tokens.py"),
+        "--input_path", input_dir, "--output_path", str(output),
+        "--tasks", str(n_tasks), "--workers", str(n_workers),
+        "--tokenizer_path", config["tokenizer_path"],
+    ]
+    if run_script(cmd, task.log_file):
+        raise ValueError("Token 计数失败，请检查分词器和运行日志")
+    return str(output / "annotated")
 
 
 def step_calc_fcd(task: Task, config: dict, input_dir: str, workers: int = 8):
@@ -431,27 +414,30 @@ def step_calc_cdf_gc(task: Task, config: dict, input_dir: str, workers: int = 8)
     output_dir = os.path.join(task.work_dir, "cdf_gc")
     n_tasks, n_workers = count_tasks_and_workers(input_dir, workers)
     gc_params = config.get("gc_params", {})
+    score_only = gc_params.get("score_only", False)
+    script = ("calc_score", "calc_gc.py") if score_only else ("data_select", "cdf_gc.py")
     cmd = [
-        "python", os.path.join(SCRIPTS_DIR, "data_select", "cdf_gc.py"),
-        "--input_path", input_dir,
-        "--output_path", output_dir,
-        "--tasks", str(n_tasks),
-        "--workers", str(n_workers),
-        "--tokenizer_path", gc_params.get("tokenizer_path", ""),
+        "python", os.path.join(SCRIPTS_DIR, *script),
+        "--input_path", input_dir, "--output_path", output_dir,
+        "--tasks", str(n_tasks), "--workers", str(n_workers),
         "--language", gc_params.get("language", "zh"),
     ]
-    if gc_params.get("score_only"):
-        cmd.append("--score-only")
+    if score_only and folder_stats(input_dir).tokens is not None:
+        cmd.append("--reuse_tokens")
+    else:
+        cmd.extend(["--tokenizer_path", gc_params.get("tokenizer_path", "")])
+    if score_only:
+        cmd.extend(["--score-only", "--gpu_count", str(gc_params.get("gpu_count", 1))])
         result_path = os.path.join(output_dir, "annotated")
     else:
+        # Only legacy resumptions use the combined GC command.
         cmd.extend(["--sample_rate", str(gc_params.get("sample_rate", 0.2))])
         result_path = os.path.join(output_dir, "2_sampling", "2_sample_result")
     if gc_params.get("ltp_model_path"):
         cmd.extend(["--ltp_model_path", gc_params["ltp_model_path"]])
     if gc_params.get("workers_per_gpu"):
         cmd.extend(["--workers_per_gpu", str(gc_params["workers_per_gpu"])])
-    cuda_devices = gc_params.get("cuda_visible_devices", "")
-    env = {"CUDA_VISIBLE_DEVICES": cuda_devices} if cuda_devices else None
+    env = {"CUDA_VISIBLE_DEVICES": gpu_selection(gc_params.get("gpu_count", 1))}
     ret = run_script(cmd, task.log_file, env=env)
     if ret != 0:
         task.set_status("error", "calc_cdf_gc", f"CDF-GC failed with exit code {ret}")
@@ -460,55 +446,28 @@ def step_calc_cdf_gc(task: Task, config: dict, input_dir: str, workers: int = 8)
     return True, result_path
 
 
-def sampling_params(kind: str, method: str, sample_rate: float) -> dict:
-    methods = {"fcd": ("cdf", "hard", "random"), "cdf_gc": ("cdf",)}
-    if method not in methods.get(kind, ()):
-        raise ValueError("请选择与评分方式匹配的采样策略")
-    if not isinstance(sample_rate, (int, float)) or not 0 < sample_rate <= 1:
-        raise ValueError("采样率应大于 0 且不超过 100%")
-    return {
-        "method": method, "sample_rate": sample_rate, "score_source": kind,
-        "unit": "doc" if kind == "fcd" else "token",
-    }
-
-
-def step_sample(task: Task, config: dict, input_dir: str, score_path: str, workers: int = 8):
-    sample_config = config.get("sample", {})
-    method = sample_config.get("method", "cdf")
-    sample_rate = sample_config.get("sample_rate", 0.2)
-    task.set_status("running", "sample", f"Sampling ({method}, rate={sample_rate})...")
-    output_dir = os.path.join(task.work_dir, "sample")
+def step_sample(task: Task, config: dict, input_dir: str, workers: int):
+    sample = validated_sample(config["sample"])
+    method = sample["method"]
+    kind = sample["score_source"] if method != "random" else "none"
+    task.set_status("running", "sample")
+    output = Path(task.work_dir) / "sample"
     n_tasks, n_workers = count_tasks_and_workers(input_dir, workers)
-
-    if sample_config.get("score_source") == "cdf_gc":
-        script = os.path.join(SCRIPTS_DIR, "data_select", "cdf_gc.py")
-        options = ["--sample-only", "--score_path", score_path]
-        result_path = os.path.join(output_dir, "2_sampling", "2_sample_result")
-    elif method in ("cdf", "hard", "random"):
-        script = os.path.join(SCRIPTS_DIR, "sample", f"{method}_sample.py")
-        options = ["--unit", sample_config.get("unit", "doc")]
-        if method != "random":
-            options.extend(["--score_path", score_path])
-        result_path = os.path.join(output_dir, "result")
-    else:
-        task.set_status("error", "sample", f"Unknown sample method: {method}")
-        return False, ""
-
     cmd = [
-        "python", script,
-        "--input_path", input_dir,
-        "--output_path", output_dir,
-        "--sample_rate", str(sample_rate),
-        "--tasks", str(n_tasks),
-        "--workers", str(n_workers),
-        *options,
+        "python", os.path.join(SCRIPTS_DIR, "sample", f"{method}_sample.py"),
+        "--input_path", input_dir, "--output_path", str(output),
+        "--tasks", str(n_tasks), "--workers", str(n_workers),
     ]
-    ret = run_script(cmd, task.log_file)
-    if ret != 0:
-        task.set_status("error", "sample", f"Sampling failed with exit code {ret}")
-        return False, ""
-    task.set_status("running", "sample", "Sampling done")
-    return True, result_path
+    for key in ("sample_rate", "unit", "score_source", "direction", "hard_ratio", "seed"):
+        cmd.extend([f"--{key}", kind if key == "score_source" else str(sample[key])])
+    scores = score_folder(task, kind)
+    if scores is not None and method != "random":
+        cmd.extend(["--score_path", str(scores)])
+    if "count_tokens" in config["steps"]:
+        cmd.extend(["--token_path", str(Path(task.work_dir) / "tokens/token_count")])
+    if run_script(cmd, task.log_file):
+        raise ValueError("采样失败，请检查分数、Token 计数和运行日志")
+    return str(output / "result")
 
 
 def step_merge_output(task: Task, result_dir: str, workers: int = 4):
@@ -553,20 +512,17 @@ def run_pipeline(task: Task, config: dict, workers: int = 8):
     steps = config.get("steps", [])
 
     try:
-        if steps == ["sample"]:
-            sample = config["sample"]
-            sampling_params(sample["score_source"], sample["method"], sample["sample_rate"])
+        if config.get("sample"):
+            validated_sample(config["sample"])
         if config.get("rerun", True):
             for folder in (task.split_dir, task.work_dir, task.output_dir):
                 shutil.rmtree(folder, ignore_errors=True)
                 os.makedirs(folder)
             Path(task.log_file).write_text("", encoding="utf-8")
         task.save_config(config)
-        if steps == ["sample"]:
-            # Repartitioning scored records would invalidate their rank and row offsets.
-            ok, current_input_dir = step_sample(task, config, task.input_dir, task.score_dir, workers)
-            if not ok:
-                return
+        if config.get("source_task"):
+            # Independent samples keep the original rank and row alignment.
+            current_input_dir = task.input_dir
         else:
             if not step_split(task, workers):
                 return
@@ -582,23 +538,22 @@ def run_pipeline(task: Task, config: dict, workers: int = 8):
                 task.set_status("completed", detail="清洗完成：所有文档均被过滤，输出为 0 条")
                 return
 
+        if "count_tokens" in steps:
+            current_input_dir = step_count_tokens(task, config, current_input_dir, workers)
+
         if "fcd" in steps:
-            ok, score_path = step_calc_fcd(task, config, current_input_dir, workers)
+            ok, _ = step_calc_fcd(task, config, current_input_dir, workers)
             if not ok:
                 return
             current_input_dir = os.path.join(task.work_dir, "fcd", "annotated")
-            sample_config = config.get("sample", {})
-            if sample_config.get("method") and sample_config.get("score_source") == "fcd":
-                ok, result_dir = step_sample(task, config, current_input_dir, score_path, workers)
-                if not ok:
-                    return
-                current_input_dir = result_dir
 
         if "cdf_gc" in steps:
-            ok, result_dir = step_calc_cdf_gc(task, config, current_input_dir, workers)
+            ok, current_input_dir = step_calc_cdf_gc(task, config, current_input_dir, workers)
             if not ok:
                 return
-            current_input_dir = result_dir
+
+        if config.get("sample"):
+            current_input_dir = step_sample(task, config, current_input_dir, workers)
 
         if not step_merge_output(task, current_input_dir, workers):
             return
@@ -631,29 +586,11 @@ def run_pipeline_async(task: Task, config: dict, workers: int = 8):
     return thread
 
 
-def _score_folder(task: Task, kind: str) -> Path:
-    if Path(task.score_dir).is_dir():
-        return Path(task.score_dir)
-    return Path(task.work_dir) / kind / ("fcd_score" if kind == "fcd" else "1_gc_data/6_normalized_gc")
-
-
 def sampling_source(task: Task) -> str:
-    """Only complete, rank-aligned score runs can seed an independent sample."""
     if not task or task.get_status().get("status") != "completed":
         return ""
-    steps = task.load_config().get("steps", [])
-    kind = next((step for step in steps if step in ("fcd", "cdf_gc")), None)
-    if not kind:
-        return ""
-    inputs = list((Path(task.work_dir) / kind / "annotated").glob("*.jsonl"))
-    if not any(path.stat().st_size for path in inputs):
-        return ""
-    suffix = ".json" if kind == "fcd" else ".jsonl"
-    scores = {path.name for path in _score_folder(task, kind).glob(f"*{suffix}")}
-    expected = {f"{rank:05d}{suffix}" for rank in range(len(inputs))}
-    if kind == "cdf_gc" and {path.name for path in inputs} != expected:
-        return ""
-    return kind if scores == expected else ""
+    scores = source_stats(task).scores
+    return scores[0] if scores else ""
 
 
 def _verify_fcd_shard(path: Path, score_file: Path):
@@ -677,37 +614,51 @@ def _verify_fcd_shard(path: Path, score_file: Path):
         raise ValueError(f"分数数量与分片 {path.name} 不一致")
 
 
-def create_sampling_task(source: Task, method: str, sample_rate: float) -> Task:
-    """Snapshot pre-sampling shards and scores so reruns survive deletion of the parent."""
+def create_sampling_task(source: Task, method: str, sample_rate: float, kind=None, unit=None,
+                         direction="high", hard_ratio=0.5, seed=42, count_tokens=False, tokenizer_path="") -> Task:
+    """Snapshot the whole pre-sample population, including its corresponding scores."""
     with RUN_LOCK:
         if RUNS:
             raise ValueError("已有任务正在运行或停止中，请等待完成")
-        kind = sampling_source(source)
-        if not kind:
-            raise ValueError("此任务没有完整的评分结果，请先完成评分")
+        if source.get_status().get("status") != "completed":
+            raise ValueError("请选择已完成的来源任务")
+        stats = source_stats(source)
+        if not stats.docs:
+            raise ValueError("该任务没有可采样的文档")
+        if kind is None:
+            kind = stats.scores[0] if stats.scores else "none"
+        if kind != "none" and kind not in stats.scores:
+            raise ValueError("所选任务没有完整的对应分数")
+        sample = sampling_params(kind, method, sample_rate, unit, direction, hard_ratio, seed)
+        if count_tokens and not Path(tokenizer_path or "").is_file():
+            raise ValueError("请填写存在的 Tokenizer 文件路径")
+        if sample["unit"] == "token" and not count_tokens and not stats.tokens:
+            raise ValueError("按 Token 采样需要完整的 Token 计数")
         config = {
-            "steps": ["sample"], "source_task": source.task_id,
-            "workers": source.load_config().get("workers", 4), "rerun": True,
-            "sample": sampling_params(kind, method, sample_rate),
+            "steps": ["count_tokens", "sample"] if count_tokens else ["sample"],
+            "source_task": source.task_id, "snapshot_score": kind, "tokenizer_path": tokenizer_path,
+            "workers": source.load_config().get("workers", 4), "rerun": True, "sample": sample,
         }
         task = Task()
         os.mkdir(task.task_dir)
         try:
             task.init()
-            os.mkdir(task.score_dir)
-            annotated = Path(source.work_dir) / kind / "annotated"
+            annotated = sampling_folder(source)
             suffix = ".json" if kind == "fcd" else ".jsonl"
-            scores = _score_folder(source, kind)
+            scores = score_folder(source, kind)
+            if scores is not None:
+                os.mkdir(task.score_dir)
             for rank, path in enumerate(sorted(annotated.glob("*.jsonl"), key=lambda p: p.name)):
-                score_file = scores / f"{rank:05d}{suffix}"
-                if kind == "fcd":
-                    _verify_fcd_shard(path, score_file)
-                elif count_jsonl_rows([score_file]) != count_jsonl_rows([path]):
-                    raise ValueError(f"分数数量与分片 {path.name} 不一致")
+                if scores is not None:
+                    score_file = scores / f"{rank:05d}{suffix}"
+                    if kind == "fcd":
+                        _verify_fcd_shard(path, score_file)
+                    elif count_jsonl_rows([score_file]) != count_jsonl_rows([path]):
+                        raise ValueError(f"分数数量与分片 {path.name} 不一致")
+                    shutil.copy2(score_file, task.score_dir)
                 shutil.copy2(path, task.input_dir)
-                shutil.copy2(score_file, task.score_dir)
             task.save_config(config)
-            label = "CDF-GC" if kind == "cdf_gc" else "FCD"
+            label = SCORES[kind] if method != "random" else "随机"
             task.set_display_name(f"采样 {task.task_id[5:]} · {label} · 来自任务 {source.task_id[5:]}")
         except Exception:
             shutil.rmtree(task.task_dir, ignore_errors=True)
@@ -716,14 +667,26 @@ def create_sampling_task(source: Task, method: str, sample_rate: float) -> Task:
 
 
 def load_scores(task: Task, score_type: str = "fcd") -> list:
-    if score_type == "fcd":
-        score_dir = _score_folder(task, "fcd")
-    elif score_type.startswith("gc:"):
-        score_dir = _score_folder(task, "cdf_gc")
-    else:
+    if score_type != "fcd" and not score_type.startswith("gc:"):
         return []
-    if not os.path.exists(score_dir):
-        return []
+    kind = "fcd" if score_type == "fcd" else "cdf_gc"
+    score_dir = score_folder(task, kind)
+    if score_dir is None:
+        # Older jobs may predate config files. Uploaded datasets carry inline metadata.
+        legacy = Path(task.work_dir) / kind / ("fcd_score" if kind == "fcd" else "1_gc_data/6_normalized_gc")
+        if legacy.is_dir():
+            score_dir = legacy
+        else:
+            values = []
+            for path in sorted(sampling_folder(task).glob("*.jsonl")):
+                with path.open(encoding="utf-8") as source:
+                    for line in source:
+                        if not line.strip():
+                            continue
+                        value = score_value(metadata(json.loads(line)), score_type)
+                        if isinstance(value, (float, int)) and math.isfinite(value):
+                            values.append(value)
+            return values
     scores = []
     if score_type == "fcd":
         for path in sorted(Path(score_dir).glob("*.json")):

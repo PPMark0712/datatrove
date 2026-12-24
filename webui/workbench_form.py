@@ -1,17 +1,24 @@
 """Map named workbench controls to persisted pipeline settings and back."""
 
+import os
 from pathlib import Path
 
 import gradio as gr
 
-from task_manager import CLEAN_RULES, sampling_params
+from clean_steps import CLEAN_RULES, enabled_filters
+from record_stats import RecordStats, finite
+from sampling import METHODS, SCORES, gpu_devices, gpu_selection, sampling_params
+
+
+MAX_WORKERS = 32
+WORKER_HINT = f"最大工作进程数须为 1 到 {MAX_WORKERS} 之间的整数。"
+SAMPLE_FIELDS = ("method", "sample_rate", "sample_source", "unit", "direction", "hard_ratio", "seed")
 
 
 def score_kind(config):
     steps = config.get("steps", [])
-    if steps == ["sample"]:
-        return config["sample"]["score_source"]
-    return next((key for key in ("fcd", "cdf_gc") if key in steps), "none")
+    return next((key for key in ("fcd", "cdf_gc") if key in steps),
+                config.get("sample", {}).get("score_source", "none"))
 
 
 def config_fields(config):
@@ -19,34 +26,38 @@ def config_fields(config):
     fcd = config.get("fcd_params", {})
     gc = config.get("gc_params", {})
     sample = config.get("sample", {})
+    steps = config.get("steps", ["data_clean"])
+    score = next((key for key in ("fcd", "cdf_gc") if key in steps), "none")
     rules = {key: config.get("clean_rules", {}).get(key, True) for key in CLEAN_RULES}
-    # Before standalone GC scoring, all CDF-GC tasks included token sampling.
-    gc_sample = "cdf_gc" in config.get("steps", []) and not gc.get("score_only", False)
+    legacy = score == "cdf_gc" and not gc.get("score_only", False) and not sample
     return {
-        "clean": "data_clean" in config.get("steps", ["data_clean"]),
+        "clean": "data_clean" in steps,
         "language_filter": rules.pop("language_filter"),
         "language_match": rules.pop("language_match"),
         "languages": config.get("languages", ["zh", "en"]),
-        "score": score_kind(config),
+        "score": score,
         "freq": fcd.get("freq_scaling_factor", 0.7),
         "wf": fcd.get("w_f", 0.5),
         "noun": fcd.get("noun_weight", 0.7),
-        "tokenizer": gc.get("tokenizer_path", ""),
-        "ltp": gc.get("ltp_model_path", ""),
-        "cuda": gc.get("cuda_visible_devices", "0"),
-        "gpu_workers": gc.get("workers_per_gpu", 4),
-        "sample": bool(sample) or gc_sample,
-        "method": sample.get("method", "cdf"),
-        "sample_rate": gc.get("sample_rate", 0.2) if gc_sample else sample.get("sample_rate", 0.2),
+        "tokenizer": config.get("tokenizer_path") or gc.get("tokenizer_path") or os.getenv("WEBUI_TOKENIZER", ""),
+        "ltp": gc.get("ltp_model_path") or os.getenv("WEBUI_LTP", ""),
+        "gpu_count": gc.get("gpu_count", 1),
+        "gpu_workers": gc.get("workers_per_gpu", 1),
+        "sample": bool(sample) or legacy,
+        "method": sample.get("method", "hard_cdf" if legacy else "cdf"),
+        "sample_rate": gc.get("sample_rate", 0.2) if legacy else sample.get("sample_rate", 0.2),
+        "sample_source": sample.get("score_source", score),
+        "unit": sample.get("unit", "token" if legacy else "doc"),
+        "direction": sample.get("direction", "high"),
+        "hard_ratio": sample.get("hard_ratio", 0.5),
+        "seed": sample.get("seed", 42),
+        "count_tokens": "count_tokens" in steps,
         **rules,
         "workers": config.get("workers", 4),
     }
 
 
 FIELDS = tuple(config_fields({}))
-METHODS = [("CDF", "cdf"), ("Hard", "hard"), ("Random", "random")]
-MAX_WORKERS = 32
-WORKER_HINT = f"最大工作进程数须为 1 到 {MAX_WORKERS} 之间的整数。"
 
 
 def config_values(task=None):
@@ -57,24 +68,48 @@ def active_stages(config):
     return enabled_filters(config_fields(config)) if "data_clean" in config.get("steps", []) else []
 
 
-def enabled_filters(rules):
-    stages = []
-    if rules["language_filter"] and (rules["language_match"] or rules["language_score"]):
-        stages.append("language")
-    if rules["quality_filter"] and any(rules[k] for k in ("gopher_repetition", "gopher_quality", "fineweb_quality")):
-        stages.append("quality")
-    if rules["minhash"]:
-        stages.append("dedup")
-    return stages
+def score_choices(stats, score="none"):
+    choices = [(f"{SCORES[score]} · 本次计算", score)] if score != "none" else []
+    choices.extend((f"{SCORES[key]} · 已有分数", key) for key in stats.scores if key != score)
+    return choices or [("无需分数 · 仅随机采样", "none")]
 
 
-def config_controls(values, busy=False, sampling=False):
+def token_required(v, stats):
+    return v["score"] == "cdf_gc" and stats.tokens is None
+
+
+def sampling_updates(v, stats, enabled=True, restore=False):
+    choices = score_choices(stats, v.get("score", "none"))
+    kind = v["sample_source"]
+    if kind not in {key for _, key in choices}:
+        kind = choices[0][1]
+    method = v["method"] if kind != "none" else "random"
+    methods = [(label, key) for key, label in METHODS.items() if key == "random" or kind != "none"]
+    units = [("文档数", "doc")]
+    if stats.tokens or v["count_tokens"] or v.get("score") == "cdf_gc":
+        units.append(("Token 数", "token"))
+    unit = v["unit"] if len(units) > 1 else "doc"
+    updates = {
+        "sample_source": gr.update(choices=choices, value=kind, interactive=enabled and len(choices) > 1),
+        "method": gr.update(choices=methods, value=method, interactive=enabled and len(methods) > 1),
+        "unit": gr.update(choices=units, value=unit, interactive=enabled and len(units) > 1),
+        "direction": gr.update(visible=method in ("hard", "hard_cdf"), interactive=enabled),
+        "hard_ratio": gr.update(visible=method == "hard_cdf", interactive=enabled),
+        "seed": gr.update(visible=method != "hard", interactive=enabled),
+        "sample_rate": gr.update(interactive=enabled),
+    }
+    if restore:
+        for key, update in updates.items():
+            update.setdefault("value", v[key])
+    return updates
+
+
+def config_controls(values, busy=False, sampling=False, stats=RecordStats(), restore=False):
     v = dict(zip(FIELDS, values, strict=True))
     clean = v["clean"] and not sampling
-    language = clean and v["language_filter"]
-    quality = clean and v["quality_filter"]
+    language, quality = clean and v["language_filter"], clean and v["quality_filter"]
     fcd, gc = v["score"] == "fcd", v["score"] == "cdf_gc"
-    sample = sampling or v["sample"]
+    required = token_required(v, stats)
     enabled = {
         "clean": not sampling, "score": not sampling, "workers": True,
         "language_filter": clean, "language_match": language, "language_score": language,
@@ -82,60 +117,46 @@ def config_controls(values, busy=False, sampling=False):
         "quality_filter": clean, "gopher_quality": quality, "gopher_repetition": quality,
         "fineweb_quality": quality, "minhash": clean, "pii": clean,
         "freq": fcd and not sampling, "wf": fcd and not sampling, "noun": fcd and not sampling,
-        "tokenizer": gc and not sampling, "ltp": gc and not sampling,
-        "cuda": gc and not sampling, "gpu_workers": gc and not sampling,
-        "sample": (fcd or gc or sample) and not sampling,
-        "method": sample and fcd, "sample_rate": sample and (fcd or gc),
+        "tokenizer": required or v["count_tokens"], "ltp": gc and not sampling,
+        "gpu_count": gc and not sampling, "gpu_workers": gc and not sampling,
+        "sample": not sampling, "count_tokens": not required,
     }
-    visibility = {
-        "sample": not sampling and (fcd or gc or sample),
-        "method": sample and fcd, "sample_rate": sample and (fcd or gc),
-    }
-    updates = []
-    for key in FIELDS:
-        update = gr.update(interactive=bool(enabled[key]) and not busy)
-        if key in visibility:
-            update["visible"] = bool(visibility[key])
-        if key == "sample_rate":
-            update["label"] = rate_label(v["score"])
-        updates.append(update)
-    return updates
+    controls = {key: gr.update(interactive=bool(active) and not busy) for key, active in enabled.items()}
+    controls["sample"]["visible"] = not sampling
+    controls["count_tokens"]["info"] = token_hint(stats, required)
+    if required:
+        controls["count_tokens"]["value"] = True
+    controls["tokenizer"]["visible"] = required or v["count_tokens"]
+    controls.update(sampling_updates(v, stats, (v["sample"] or sampling) and not busy, restore))
+    if restore:
+        for key in FIELDS:
+            controls[key].setdefault("value", v[key])
+    return [controls[key] for key in FIELDS]
 
 
-def rate_label(score):
-    return "目标采样率（按 token 数）" if score == "cdf_gc" else "目标采样率（按文档数）"
+def token_hint(stats, required=False):
+    if required:
+        return "GC 评分需要 Token 数，已自动开启。"
+    if stats.tokens is not None:
+        return f"已有 {stats.tokens:,} 个 Token。开启后将用指定分词器重新计算。"
+    return "统计每篇文档的 Token 数，支持按 Token 预算采样。"
 
 
-def form_sections(values, sampling=False):
-    v = dict(zip(FIELDS, values, strict=True))
-    return {
-        "pipeline": not sampling,
-        "rules": v["clean"],
-        "fcd": v["score"] == "fcd",
-        "gc": v["score"] == "cdf_gc",
-        "sampling": sampling or v["sample"] or v["score"] != "none",
-        "sampler": (sampling or v["sample"]) and v["score"] != "none",
-    }
-
-
-def sample_description(score, method, rate):
-    if score == "cdf_gc":
-        return "按归一化复杂度分配抽取概率，目标比例按 token 总量计算。"
-    if method == "hard":
-        return "每个分片优先保留高分文档，数量向下取整。"
-    if method == "random":
-        return "在每个分片中随机抽取文档，数量向下取整。"
-    text = "优先保留部分高分文档，其余按分数分布抽取，实际数量会波动。"
-    if rate and rate > 0.5:
-        text += "概率采样部分的比例上限为 50%。"
-    return text
+def sample_description(method, unit, token_available):
+    text = {
+        "hard": "按分数在全部文档中排序，优先保留高分或低分文档。",
+        "random": "从全部文档中随机抽取，无需分数。",
+        "cdf": "按分数的累计分布加权抽取，分数越高，入选机会越大。",
+        "hard_cdf": "先按指定方向选取 Hard 份额，再对剩余文档做 CDF 采样。",
+    }[method]
+    if not token_available:
+        return text + " 开启 Token 计数后可按 Token 数采样。"
+    return text + (" 按整篇文档抽取，不超过 Token 预算。" if unit == "token" else "")
 
 
 def config_error(v):
-    if not v["clean"] and v["score"] == "none":
-        return "请开启数据清洗或选择一种评分方式。"
-    if v["sample"] and v["score"] == "none":
-        return "请先选择评分方式，或关闭「评分后立即采样」。"
+    if not (v["clean"] or v["score"] != "none" or v["count_tokens"] or v["sample"]):
+        return "请至少选择一个处理步骤。"
     if v["clean"] and v["language_filter"] and v["language_match"]:
         if not v["languages"]:
             return "请选择要保留的语言，或关闭目标语言筛选。"
@@ -151,7 +172,7 @@ def config_hint(values, sampling=False):
     if not valid_workers(v["workers"]):
         return WORKER_HINT
     if sampling:
-        return "仅使用这次采样任务保存的评分副本，原评分任务不受影响。"
+        return "仅使用此任务保存的文档副本，原任务不受影响。"
     if error := config_error(v):
         return error
     if v["score"] != "none" and not (v["clean"] and v["language_filter"] and v["language_match"]):
@@ -163,64 +184,126 @@ def config_hint(values, sampling=False):
 
 
 def validate_gpu(v):
-    if not v["gpu_workers"] or v["gpu_workers"] < 1:
-        raise gr.Error("每张 GPU 的进程数至少为 1")
-    devices = [part.strip() for part in (v["cuda"] or "").split(",")]
-    if not all(part.isdecimal() for part in devices) or len(set(devices)) != len(devices):
-        raise gr.Error("请填写不重复的 CUDA 设备编号，例如 0 或 0,1")
-    v["cuda"] = ",".join(devices)
-    if not v["tokenizer"] or not Path(v["tokenizer"]).is_file():
-        raise gr.Error("请填写存在的 Tokenizer 文件路径")
+    workers = v["gpu_workers"]
+    if not valid_workers(workers):
+        raise gr.Error(f"每张 GPU 的进程数须为 1 到 {MAX_WORKERS} 之间的整数")
+    devices = gpu_selection(v["gpu_count"])
     if not v["ltp"] or not Path(v["ltp"]).is_dir():
         raise gr.Error("请填写存在的 LTP 模型目录")
     try:
         import torch
     except ImportError as exc:
         raise gr.Error("当前环境未安装 PyTorch，请先配置 CUDA 和 CDF-GC 依赖") from exc
-    if not torch.cuda.is_available():
-        raise gr.Error("当前服务器没有可用的 CUDA GPU，请在 GPU 服务器上运行 CDF-GC")
+    physical = [int(i) for i in devices.split(",") if i.isdecimal()]
+    required = int(v["gpu_count"])
+    if physical and "CUDA_VISIBLE_DEVICES" not in os.environ:
+        required = max(required, max(physical) + 1)
+    if not torch.cuda.is_available() or torch.cuda.device_count() < required:
+        raise gr.Error("服务器当前可用的 GPU 不足，请检查部署配置或减少 GPU 并行数")
 
 
 def valid_workers(value):
-    return value is not None and 1 <= value <= MAX_WORKERS and int(value) == value
+    return finite(value) and 1 <= value <= MAX_WORKERS and int(value) == value
 
 
-def make_config(*values, previous=None):
+def make_config(*values, previous=None, stats=RecordStats()):
     v = dict(zip(FIELDS, values, strict=True))
-    workers = v["workers"]
-    if not valid_workers(workers):
+    if not valid_workers(v["workers"]):
         raise gr.Error(WORKER_HINT)
-    if previous and previous.get("steps") == ["sample"]:
-        sample = previous["sample"]
-        method = "cdf" if sample["score_source"] == "cdf_gc" else v["method"]
-        return {**previous, "workers": int(workers), "rerun": True,
-                "sample": sampling_params(sample["score_source"], method, v["sample_rate"])}
+    child = previous and previous.get("source_task")
+    if child:
+        v.update(clean=False, score="none", sample=True)
     if error := config_error(v):
         raise gr.Error(error)
     steps = ["data_clean"] if v["clean"] else []
+    if v["count_tokens"] or token_required(v, stats):
+        if not v["tokenizer"] or not Path(v["tokenizer"]).is_file():
+            raise gr.Error("请填写存在的 Tokenizer 文件路径")
+        steps.append("count_tokens")
     if v["score"] == "cdf_gc":
         validate_gpu(v)
     if v["score"] != "none":
         steps.append(v["score"])
     config = {
-        "steps": steps, "languages": v["languages"] or [], "workers": int(workers), "rerun": True,
-        "clean_rules": {key: v[key] for key in CLEAN_RULES},
-        "fcd_params": {"freq_scaling_factor": v["freq"], "w_f": v["wf"], "noun_weight": v["noun"]},
-        "gc_params": {"score_only": not v["sample"], "sample_rate": v["sample_rate"], "language": "zh",
-                      "tokenizer_path": v["tokenizer"], "ltp_model_path": v["ltp"],
-                      "cuda_visible_devices": v["cuda"], "workers_per_gpu": int(v["gpu_workers"] or 4)},
+        "steps": steps, "workers": int(v["workers"]), "rerun": True,
+        "tokenizer_path": v["tokenizer"],
     }
-    if v["sample"] and v["score"] == "fcd":
-        config["sample"] = sampling_params("fcd", v["method"], v["sample_rate"])
+    if child:
+        config.update(source_task=child, snapshot_score=previous.get("snapshot_score", score_kind(previous)))
+    else:
+        config.update(
+            languages=v["languages"] or [],
+            clean_rules={key: v[key] for key in CLEAN_RULES},
+            fcd_params={"freq_scaling_factor": v["freq"], "w_f": v["wf"], "noun_weight": v["noun"]},
+            gc_params={"score_only": True, "language": "zh", "tokenizer_path": v["tokenizer"],
+                       "ltp_model_path": v["ltp"], "gpu_count": int(v["gpu_count"] or 1),
+                       "workers_per_gpu": int(v["gpu_workers"] or 1)},
+        )
+    if v["sample"]:
+        kind = v["sample_source"]
+        if kind == "none" and v["score"] != "none":
+            kind = v["score"]
+        if kind != "none" and kind != v["score"] and kind not in stats.scores:
+            raise ValueError("采样依据不在当前输入中，请重新选择")
+        if v["unit"] == "token" and not stats.tokens and "count_tokens" not in steps:
+            raise ValueError("按 Token 采样需要开启计数或提供完整的计数结果")
+        config["sample"] = sampling_params(kind, v["method"], v["sample_rate"], v["unit"],
+                                            v["direction"], v["hard_ratio"], v["seed"])
+        steps.append("sample")
     return config
 
 
-def sampling_controls():
+def sampling_controls(fields):
     with gr.Row(elem_classes="sample-controls"):
-        method = gr.Radio(METHODS, value="cdf", label="采样策略", min_width=245)
-        rate = gr.Slider(0.01, 1, value=0.2, step=0.01, label=rate_label("fcd"), min_width=220)
-    note = gr.Markdown(sample_description("fcd", "cdf", 0.2), elem_classes="helper")
-    return method, rate, note
+        fields["sample_source"] = gr.Dropdown(label="采样依据", choices=[("无需分数 · 仅随机采样", "none")],
+                                               value="none", filterable=False, min_width=190, scale=2)
+        fields["unit"] = gr.Radio([("文档数", "doc")], value="doc", label="采样单位", min_width=205, scale=2)
+        fields["sample_rate"] = gr.Number(label="采样率（0.2 即 20%）", value=0.2, min_width=145, scale=1)
+    with gr.Row(elem_classes="sample-controls"):
+        fields["method"] = gr.Radio([(name, key) for key, name in METHODS.items()],
+                                    value="cdf", label="采样策略", min_width=310, scale=3)
+        fields["direction"] = gr.Radio([("高分优先", "high"), ("低分优先", "low")],
+                                       value="high", label="Hard 方向", min_width=205, scale=2)
+        fields["hard_ratio"] = gr.Number(label="Hard 份额（0–1）", value=0.5, min_width=135)
+        fields["seed"] = gr.Number(label="随机种子", value=42, precision=0, min_width=120)
+    return gr.Markdown(elem_classes="helper")
+
+
+class ResultSampler:
+    """Choose an existing task and keep its score files paired with its own input."""
+
+    def __init__(self):
+        self.source = gr.Dropdown(label="来源任务", choices=[], value=None, filterable=False, elem_id="sample-task")
+        self.heading = gr.HTML()
+        self.count = gr.Checkbox(label="Token 计数", value=False, elem_classes=["toggle", "module"])
+        self.tokenizer = gr.Textbox(label="Tokenizer 文件路径", visible=False, placeholder="/models/tokenizer.json")
+        fields = {}
+        self.note = sampling_controls(fields)
+        self.params = [fields[key] for key in SAMPLE_FIELDS]
+        self.inputs = [*self.params, self.count, self.tokenizer]
+        self.outputs = [self.heading, self.note, *self.inputs]
+
+    def updates(self, stats, config, values=None):
+        restore = values is None
+        if restore:
+            v = config_fields(config)
+            selected = score_kind(config)
+            if selected not in stats.scores:
+                selected = stats.scores[0] if stats.scores else "none"
+            v.update(score="none", sample_source=selected, count_tokens=False, sample_rate=0.2,
+                     method="cdf" if stats.scores else "random", direction="high", seed=42, hard_ratio=0.5,
+                     unit="token" if selected == "cdf_gc" and stats.tokens else "doc")
+        else:
+            v = dict(zip((*SAMPLE_FIELDS, "count_tokens", "tokenizer"), values, strict=True))
+        updates = sampling_updates(v, stats, restore=restore)
+        heading = f"使用采样前的 {stats.docs:,} 篇文档，独立保存结果。" if stats.docs else "来源任务没有可用的文档。"
+        note = sample_description(updates["method"]["value"], updates["unit"]["value"],
+                                  len(updates["unit"]["choices"]) > 1)
+        return [
+            f'<p class="muted">{heading}</p>', note, *(updates[key] for key in SAMPLE_FIELDS),
+            gr.update(value=False, info=token_hint(stats)) if restore else gr.skip(),
+            gr.update(visible=v["count_tokens"], **({"value": v["tokenizer"]} if restore else {})),
+        ]
 
 
 def worker_button(label, delta):
@@ -277,16 +360,19 @@ class WorkbenchForm:
                     fields["noun"] = gr.Slider(0, 1, value=0.7, step=0.05, label="名词权重")
                 with gr.Column(visible=False) as sections["gc"]:
                     gr.Markdown("评分需要 CUDA GPU，后续采样可在 CPU 上运行。", elem_classes="helper")
+                    fields["ltp"] = gr.Textbox(label="LTP 模型目录", placeholder="/models/ltp")
+                    limit = len(gpu_devices())
                     with gr.Row():
-                        fields["tokenizer"] = gr.Textbox(label="Tokenizer 文件路径", placeholder="/models/tokenizer.json")
-                        fields["ltp"] = gr.Textbox(label="LTP 模型目录", placeholder="/models/ltp")
-                    with gr.Row():
-                        fields["cuda"] = gr.Textbox(label="CUDA 设备", value="0")
-                        fields["gpu_workers"] = gr.Number(label="每张 GPU 的进程数", value=4, minimum=1, precision=0)
-        with gr.Column(visible=False, elem_classes="sample-config") as sections["sampling"]:
-            switch("sample", "评分后立即采样", "关闭时输出全部已评分记录。", level="module", value=False)
-            with gr.Column(visible=False) as sections["sampler"]:
-                fields["method"], fields["sample_rate"], self.note = sampling_controls()
+                        fields["gpu_count"] = gr.Number(label=f"GPU 并行数（已分配 {limit} 张）", value=1,
+                                                        minimum=1, maximum=max(1, limit), precision=0)
+                        fields["gpu_workers"] = gr.Number(label="每张 GPU 的进程数", value=1, minimum=1, precision=0)
+        with gr.Column(elem_classes="sample-config"):
+            switch("count_tokens", "Token 计数", token_hint(RecordStats()), "module", False)
+            fields["tokenizer"] = gr.Textbox(label="Tokenizer 文件路径", visible=False, placeholder="/models/tokenizer.json")
+        with gr.Column(elem_classes="sample-config"):
+            switch("sample", "数据采样", "开启后只输出抽取的文档。也可先查看全部结果，再单独采样。", "module", False)
+            with gr.Column(visible=False, elem_id="run-sampler") as sections["sampler"]:
+                self.note = sampling_controls(fields)
         with gr.Row(elem_id="worker-field"):
             gr.HTML(f'最大工作进程数 <span class="muted">1–{MAX_WORKERS}</span>', js_on_load="""
                 const field = element.closest('#worker-field');
@@ -309,15 +395,18 @@ class WorkbenchForm:
         self.sections = sections
         self.outputs = [self.feedback, self.note, *sections.values(), decrease, increase, *self.inputs]
 
-    def updates(self, values, busy=False, sampling=False, restore=False):
-        controls = config_controls(values, busy, sampling)
-        if restore:
-            controls = [dict(control, value=value) for value, control in zip(values, controls, strict=True)]
-        visibility = form_sections(values, sampling)
+    def updates(self, values, busy=False, sampling=False, restore=False, stats=RecordStats()):
+        controls = config_controls(values, busy, sampling, stats, restore)
         v = dict(zip(FIELDS, values, strict=True))
+        visibility = {
+            "pipeline": not sampling, "rules": v["clean"], "fcd": v["score"] == "fcd",
+            "gc": v["score"] == "cdf_gc", "sampler": sampling or v["sample"],
+        }
+        state = dict(zip(FIELDS, controls, strict=True))
         return [
             config_hint(values, sampling),
-            sample_description(v["score"], v["method"], v["sample_rate"]),
+            sample_description(state["method"]["value"], state["unit"]["value"],
+                               len(state["unit"]["choices"]) > 1),
             *(gr.update(visible=visibility[key]) for key in self.sections),
             gr.update(interactive=not busy and v["workers"] != 1),
             gr.update(interactive=not busy and v["workers"] != MAX_WORKERS),

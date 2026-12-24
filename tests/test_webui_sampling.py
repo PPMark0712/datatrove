@@ -197,15 +197,16 @@ def test_gc_sample_uses_normalized_scores_without_models(task, monkeypatch):
     task.save_config({"steps": ["cdf_gc"], "gc_params": {"score_only": True}})
     task.set_status("completed")
     assert tm.sampling_source(task) == "cdf_gc"
-    with pytest.raises(ValueError):
-        tm.create_sampling_task(task, "hard", 0.5)
+    hard = tm.create_sampling_task(task, "hard", 0.5, unit="doc", direction="low")
+    tm.run_pipeline(hard, hard.load_config(), workers=1)
+    assert [row["text"] for row in read_rows(hard.output_dir)] == ["测试0"]
     sample = tm.create_sampling_task(task, "cdf", 1)
     assert sample.load_config()["sample"]["unit"] == "token"
     assert tm.load_scores(sample, "gc:pos_ent") == [0.4, 0.8]
     assert tm.load_scores(sample, "gc:score") == pytest.approx([0.4, 0.8])
     tm.run_pipeline(sample, sample.load_config(), workers=1)
     assert sample.get_status()["status"] == "completed", sample.get_log()
-    assert "--sample-only" in sample.get_log()
+    assert "cdf_sample.py" in sample.get_log() and "calc_gc.py" not in sample.get_log()
     output = read_rows(sample.output_dir)
     assert [row["text"] for row in output] == ["测试0", "测试1"]
     assert [row["metadata"]["normalized_gc"] for row in output] == [score["normalized_gc"] for score in scores]

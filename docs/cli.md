@@ -25,6 +25,7 @@ python scripts/merge_split/merge.py \
 
 | 脚本 | 功能 |
 |------|------|
+| `scripts/calc_score/calc_gc.py` | [独立计算 GC 分数](cdf_gc.md)，可复用 Token 计数 |
 | `scripts/calc_score/calc_fcd.py` | 计算 FCD 分数 |
 | `scripts/calc_score/calc_ppl.py` | 计算困惑度 |
 | `scripts/calc_score/count_tokens.py` | 统计 token 数 |
@@ -32,12 +33,16 @@ python scripts/merge_split/merge.py \
 | `scripts/data_select/cdf_gc.py` | CDF-GC 完整流水线 |
 | `scripts/data_select/eta_dacp.py` | ETA-DACP 数据筛选 |
 | `scripts/sample/cdf_sample.py` | CDF 采样 |
-| `scripts/sample/hard_sample.py` | Hard 采样 |
+| `scripts/sample/hard_sample.py` | Hard 高分或低分优先采样 |
+| `scripts/sample/hard_cdf_sample.py` | [Hard + CDF 混合采样](sampling.md) |
 | `scripts/sample/random_sample.py` | 随机采样 |
 | `scripts/merge_split/split.py` | 文件拆分 |
 | `scripts/merge_split/merge.py` | 文件合并 |
 | `scripts/sort/sort_data_by_score.py` | 按分数排序 |
-| `scripts/data_clean/data_cleaning.py` | 数据清洗 |
+| `scripts/data_clean/language_filter.py` | 语言过滤 |
+| `scripts/data_clean/quality_filter.py` | 文本质量筛选 |
+| `scripts/data_clean/minhash.py` | MinHash 去重及可选隐私处理 |
+| `scripts/data_clean/data_cleaning.py` | 串联上述清洗阶段 |
 
 ## 通用参数
 

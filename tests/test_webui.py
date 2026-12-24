@@ -13,6 +13,7 @@ pytest.importorskip("gradio")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "webui"))
 import task_manager as tm
 import handlers
+import record_stats
 import app as webapp
 
 
@@ -23,12 +24,12 @@ def task(tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "WORKSPACE_DIR", tm.WORKSPACE_DIR)
     Path(tm.TASKS_DIR).mkdir()
     Path(tm.WORKSPACE_DIR).mkdir()
-    tm._count_rows.cache_clear()
+    record_stats._inspect.cache_clear()
     task = tm.Task()
     task.init()
     yield task
     tm.RUNS.clear()
-    tm._count_rows.cache_clear()
+    record_stats._inspect.cache_clear()
 
 
 @pytest.mark.parametrize("score", [0.0, 0.45, 1.0])
@@ -104,7 +105,7 @@ def test_worker_field_and_live_task_progress(task):
     assert controls[number]["value"] == 32
     assert len(arrows) == 2 and all(not controls[c]["interactive"] for c in [number, *arrows])
     header = next(c for c in controls if getattr(c, "elem_id", None) == "task-status")
-    assert "第 2 / 2 步 · FCD 评分" in controls[header]
+    assert "第 4 / 4 阶段 · FCD 评分" in controls[header]
     assert "<progress" in controls[header] and "value=" not in controls[header]
 
     folder = Path(task.work_dir) / "fcd/logs/calc_fcd"
@@ -377,7 +378,7 @@ def test_gc_plot_uses_selected_component(task):
     task.set_status("completed")
     summary, stats, _ = handlers.result_view(task)
     assert handlers.has_scores(stats)
-    assert "30%" in summary and "token" in summary
+    assert "30%" in summary and "Token" in summary
 
 
 def test_sample_summary_and_preview(task):
@@ -443,11 +444,13 @@ def test_disabled_stages_hidden_in_statistics_and_audit(task):
     assert audit["choices"] == [("质量过滤", "quality")]
 
 
-def test_gc_score_first_and_legacy_inline_sampling(task, monkeypatch):
+def test_gc_score_first_and_legacy_inline_sampling(task, monkeypatch, tmp_path):
     import workbench_form as form
 
     fields = form.config_fields({})
-    fields.update(score="cdf_gc", languages=["zh"])
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.touch()
+    fields.update(score="cdf_gc", languages=["zh"], tokenizer=str(tokenizer))
     monkeypatch.setattr(form, "validate_gpu", lambda _: None)
     config = handlers.make_config(*fields.values())
     assert config["gc_params"]["score_only"]
@@ -456,9 +459,12 @@ def test_gc_score_first_and_legacy_inline_sampling(task, monkeypatch):
     assert "目标采样率" not in handlers.result_view(task)[0]
     fields.update(sample=True, sample_rate=0.35)
     config = handlers.make_config(*fields.values())
-    assert not config["gc_params"]["score_only"]
-    del config["gc_params"]["score_only"]
-    assert form.config_fields(config) == fields
+    assert config["gc_params"]["score_only"]
+    assert config["steps"] == ["data_clean", "count_tokens", "cdf_gc", "sample"]
+    assert config["sample"]["sample_rate"] == 0.35
+    config = {"steps": ["cdf_gc"], "gc_params": {"sample_rate": 0.35}}
+    assert form.config_fields(config)["sample"]
+    assert form.config_fields(config)["unit"] == "token"
     task.save_config(config)
     assert "35%" in handlers.result_view(task)[0]
 

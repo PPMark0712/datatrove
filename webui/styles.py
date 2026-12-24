@@ -1,5 +1,8 @@
 """Workbench layout, with native Gradio controls for focus, input and uploads."""
 
+from task_progress import PROGRESS_CSS
+
+
 CUSTOM_CSS = """
 :root {
     --canvas: #f4f7f9;
@@ -152,7 +155,7 @@ footer { display: none !important; }
 #dataset-panel { padding: 26px; }
 .name-actions { align-items: end !important; }
 .name-actions > button { flex-grow: 0 !important; min-width: 104px !important; margin-bottom: 10px; white-space: nowrap; }
-.task-heading { align-items: center !important; gap: 12px; }
+.task-heading { align-items: start !important; gap: 12px; }
 .task-heading > button { min-height: 32px !important; font-size: 13px !important; }
 .status-line { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--dim); font-size: 13px; }
 .status-line strong { font-size: 22px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
@@ -192,10 +195,27 @@ footer { display: none !important; }
 .task-tabs .tabitem > .column { gap: 16px; }
 #score-form .row .block { min-width: min(220px, 100%) !important; }
 .sample-controls .form { gap: 14px !important; }
-.sample-controls .form > .block { min-width: min(260px, 100%) !important; }
-#score-form .input-container input[type="number"] {
-    background: var(--subtle); border: 1px solid var(--line); border-radius: 8px;
+.sample-controls .form > .block { min-width: min(140px, 100%) !important; }
+.sample-controls .form, .sample-controls { align-items: flex-start !important; }
+.sample-controls :is(.wrap, .wrap-inner) { gap: 6px; }
+.sample-config { border-top: 1px solid var(--line); padding-top: 16px; }
+.sample-config .module .label-text { font-size: 16px; }
+#run-sampler { gap: 12px; padding: 14px 16px; background: var(--subtle); border-radius: 10px; }
+#resample .form { background: transparent; }
+#resample .helper, #run-sampler .helper { margin: 0; }
+.sample-controls input[type=number] { appearance: textfield; }
+.sample-controls input[type=number], #score-form input[type=number] {
+    border: 1px solid var(--line) !important; border-radius: 8px !important; background: var(--surface) !important;
 }
+.sample-controls input[type=number]:focus, #score-form input[type=number]:focus {
+    border-color: var(--ring) !important;
+}
+.sample-controls input[type=number]::-webkit-inner-spin-button { appearance: none; }
+#delete-task { color: var(--dim); }
+#delete-task:hover { color: #a53535; border-color: #e5bab6; background: #fff5f4; }
+#edit-task-name { padding: 4px 12px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.result-metrics ~ .volume { font-variant-numeric: tabular-nums; }
+
 
 /* The input stays focusable. Only its visual appearance changes. */
 #pipeline-form, #clean-rules, .rule-row, #score-form, .sample-config, #resample { gap: 12px !important; }
@@ -417,4 +437,4 @@ footer { display: none !important; }
 @media (prefers-reduced-motion: reduce) {
     .gradio-container * { transition: none !important; }
 }
-"""
+""" + PROGRESS_CSS

@@ -18,6 +18,23 @@
 
 处理短文本时，可以先关闭 Gopher 文本质量和 FineWeb 版式质量，避免词数下限和短行规则剔除有效样本。若只想脱敏，关闭语言、质量和 MinHash 三项即可。
 
+## 单独执行清洗阶段
+
+工作台按配置依次调用以下入口。每个脚本都可以直接读取普通 JSONL 目录。质量筛选和 MinHash 的输入布局默认为 `raw`。串联时要指定上一步的目录布局，只让通过的文档进入下一个阶段。
+
+```bash
+python scripts/data_clean/language_filter.py \
+  --input_path /data/raw --output_path /runs/clean --languages en --tasks 8 --workers 4
+python scripts/data_clean/quality_filter.py \
+  --input_path /runs/clean/1_language_filter/output --input_layout language \
+  --output_path /runs/clean --tasks 8 --workers 4
+python scripts/data_clean/minhash.py \
+  --input_path /runs/clean/2_quality_filter --input_layout quality \
+  --output_path /runs/clean --pii --tasks 8 --workers 4
+```
+
+跳过质量筛选时，MinHash 可使用 `--input_layout language` 直接读取语言过滤的输出。独立的 MinHash 脚本用 `--pii` 开启隐私处理，配合 `--no-minhash` 可单独脱敏。组合入口 `data_cleaning.py` 保留原有默认值。更换输入或规则时请使用新的输出目录，以免复用旧的完成标记。
+
 ## 查看清洗结果
 
 WebUI 的「结果与分析」提供「清洗详情」，按语言过滤、质量过滤、MinHash 去重查看被移除的记录。列表展示中文原因，点击记录可查看完整原文和 metadata 中的 `filter_reason`。预览每页 20 条、最多 100 条，切换阶段自动加载并清空上条详情。即使最终输出为空也可查看清洗详情。采样未选中的记录不包含在内。

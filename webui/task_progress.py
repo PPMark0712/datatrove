@@ -3,10 +3,23 @@
 import json
 import os
 import time
+from dataclasses import dataclass
 from functools import lru_cache
+from html import escape
 from pathlib import Path
 
+if __package__:
+    from .clean_steps import cleaning_steps
+else:
+    from clean_steps import cleaning_steps
 
+
+STEP_NAMES = {
+    "split": "输入分片", "data_clean": "数据清洗", "language_filter": "语言过滤",
+    "quality_filter": "质量筛选", "minhash": "MinHash 去重", "pii": "隐私处理",
+    "count_tokens": "Token 计数", "calc_fcd": "FCD 评分", "calc_cdf_gc": "CDF-GC 评分",
+    "sample": "采样", "merge_output": "整理结果",
+}
 GC_STAGES = {
     "gc/dependency_parsing": "依存句法分析",
     "gc/part_of_speech_predicting": "词性标注",
@@ -18,69 +31,124 @@ GC_SAMPLING = {
     "sampling/probability_calculator": "计算采样概率",
     "sampling/sample_result": "按 token 预算采样",
 }
+MINHASH_STAGES = {
+    "1_signatures": "生成 MinHash 签名",
+    "2_buckets": "匹配 MinHash 分桶",
+    "3_cluster": "聚类相似文档",
+    "4_filter": "移除重复文档",
+}
 
 
 def _steps(config):
-    """Top-level work excludes setup, splitting and final output assembly."""
+    """Only requested operations receive a segment. Preparation and export are ancillary."""
     steps = config.get("steps", [])
-    plan = []
-    if "data_clean" in steps:
-        plan.append("data_clean")
+    plan = cleaning_steps(config) if "data_clean" in steps else []
+    if "count_tokens" in steps:
+        plan.append("count_tokens")
     if "fcd" in steps:
         plan.append("calc_fcd")
-        sample = config.get("sample", {})
-        if sample.get("method") and sample.get("score_source") == "fcd":
-            plan.append("sample")
     if "cdf_gc" in steps:
         plan.append("calc_cdf_gc")
-        if not config.get("gc_params", {}).get("score_only"):
-            plan.append("sample")
-    return ["sample"] if steps == ["sample"] else plan
+    # Older runs kept sampling inside a scoring command.
+    legacy_gc = "cdf_gc" in steps and not config.get("gc_params", {}).get("score_only")
+    legacy_fcd = "fcd" in steps and config.get("sample", {}).get("method")
+    if "sample" in steps or legacy_gc or legacy_fcd:
+        plan.append("sample")
+    return plan
 
 
-def _executors(task, step, config):
-    """Enumerate just the known executor locations, in execution order for mtime ties."""
-    work = Path(task.work_dir)
-    if step == "split":
-        yield Path(task.split_dir) / "logs", "写入分片", step
-    elif step == "data_clean":
-        logs = work / "data_clean/logs"
-        yield logs / "1_language_filter", "语言过滤", step
-        yield logs / "tokenizer_groups", "按分词方式分组", step
-        rules = config.get("clean_rules", {})
-        output = "MinHash 去重" if rules.get("minhash", True) else "写入清洗结果"
-        if rules.get("pii", True):
-            output = "MinHash 去重与隐私处理" if rules.get("minhash", True) else "隐私处理"
-        quality, dedup = logs / "2_quality_filter", logs / "3_minhash_deduplication"
-        groups = {p.name for root in (quality, dedup) for p in root.glob("*") if p.is_dir()}
+@dataclass(frozen=True)
+class Executor:
+    """An executor covers [start, start + weight] within its parent operation."""
+
+    folder: Path
+    label: str
+    step: str
+    start: float = 0
+    weight: float = 1
+
+
+def _clean_executors(root, step, config):
+    logs = root / "logs"
+    active = cleaning_steps(config)
+    if step in ("data_clean", "language_filter"):
+        yield Executor(logs / "1_language_filter", "识别语言与置信度", "language_filter")
+    for current in active:
+        if current == "language_filter" or step not in ("data_clean", current):
+            continue
+        quality = current == "quality_filter"
+        if quality:
+            stage, operations = "2_quality_filter", {"": "质量筛选"}
+        else:
+            stage = "3_minhash_deduplication"
+            operations = MINHASH_STAGES if current == "minhash" else {"4_filter": "隐私处理"}
+            if current == "minhash" and config.get("clean_rules", {}).get("pii", True):
+                operations = {**operations, "4_filter": "移除重复文档与隐私处理"}
+
+        # Reserve one pass for tokenizer grouping when no language labels exist.
+        # All language groups are known by the time the first group starts.
+        start = 0
+        if not quality and "quality_filter" in active:
+            parents = [p.parent for p in (root / "2_quality_filter").glob("*/output") if any(p.glob("*.jsonl"))]
+        elif "language_filter" in active:
+            parents = (root / "1_language_filter/output").glob("*")
+        elif current == "pii":
+            parents = []
+        else:
+            start = 1 / (1 + len(operations))
+            yield Executor(logs / "tokenizer_groups", "按分词方式分组", current, 0, start)
+            parents = (root / "tokenizer_groups/output").glob("*")
+
+        groups = {p.name for p in parents if p.is_dir()}
+        groups.update(p.name for p in (logs / stage).glob("*") if p.is_dir())
+        if not groups:
+            continue
+        weight = (1 - start) / (len(groups) * len(operations))
         for group in sorted(groups):
             lang = {"en": "英文", "zh": "中文", "und": "其他"}.get(group, group)
             suffix = "" if group == "all" else f" · {lang}"
-            yield quality / group, "质量筛选" + suffix, step
-            for folder, stage in (
-                ("1_signatures", "生成 MinHash 签名"),
-                ("2_buckets", "匹配 MinHash 分桶"),
-                ("3_cluster", "聚类相似文档"),
-                ("4_filter", output),
-            ):
-                yield dedup / group / folder, stage + suffix, step
+            for folder, label in operations.items():
+                yield Executor(logs / stage / group / folder, label + suffix, current, start, weight)
+                start += weight
+
+    if step == "data_clean" and "minhash" not in active and "pii" not in active:
+        for folder in (logs / "3_minhash_deduplication").glob("*/4_filter"):
+            yield Executor(folder, "写入清洗结果", active[-1] if active else step)
+
+
+def _executors(task, step, config):
+    """Enumerate known executor locations in execution order for mtime ties."""
+    work = Path(task.work_dir)
+    if step == "split":
+        yield Executor(Path(task.split_dir) / "logs", "写入分片", step)
+    elif step in ("data_clean", "language_filter", "quality_filter", "minhash", "pii"):
+        yield from _clean_executors(work / "data_clean", step, config)
+    elif step == "count_tokens":
+        yield Executor(work / "tokens/logs/count_tokens", "统计文档长度", step)
     elif step == "calc_fcd":
-        yield work / "fcd/logs/calc_fcd", "计算词汇难度", step
+        yield Executor(work / "fcd/logs/calc_fcd", "计算词汇难度", step)
     elif step in ("calc_cdf_gc", "sample"):
         logs = work / ("cdf_gc" if step == "calc_cdf_gc" else "sample") / "logs"
         sample = config.get("sample", {})
         if step == "calc_cdf_gc":
-            for folder, stage in GC_STAGES.items():
-                yield logs / folder, stage, step
+            for index, (folder, label) in enumerate(GC_STAGES.items()):
+                yield Executor(logs / folder, label, step, index / len(GC_STAGES), 1 / len(GC_STAGES))
             if config.get("gc_params", {}).get("score_only"):
                 return
-        elif sample.get("score_source") != "cdf_gc":
-            labels = {"cdf": "CDF 采样", "hard": "高分优先采样", "random": "随机采样"}
-            yield logs / "counter", "统计文档数", step
-            yield logs, labels.get(sample.get("method"), "抽取文档"), step
-            return
-        for folder, stage in GC_SAMPLING.items():
-            yield logs / folder, stage, "sample"
+        else:
+            low = sample.get("direction") == "low"
+            labels = {
+                "cdf": "CDF 采样", "hard": "低分优先采样" if low else "高分优先采样",
+                "hard_cdf": "Hard + CDF 采样", "random": "随机采样",
+            }
+            counter = (logs / "counter/executor.json").is_file()
+            if counter:
+                yield Executor(logs / "counter", "建立采样索引", step, 0, 0.5)
+            start = 0.5 if counter else 0
+            yield Executor(logs, labels.get(sample.get("method"), "抽取文档"), step, start, 1 - start)
+        # GC-only legacy CPU sampling used two executors.
+        for index, (folder, label) in enumerate(GC_SAMPLING.items()):
+            yield Executor(logs / folder, label, "sample", index / len(GC_SAMPLING), 1 / len(GC_SAMPLING))
 
 
 @lru_cache(maxsize=64)
@@ -115,7 +183,7 @@ def _completed(folder, total, modified, inode):
 
 def _done(folder, total, since):
     if since:
-        # Standalone GC resampling overwrites markers even on resume.
+        # Sampling overwrites markers even on resume.
         return _count_ranks(folder, total, since)
     stat = folder.stat()
     # Windows can give multiple markers the same timestamp within one clock tick.
@@ -126,7 +194,7 @@ def _done(folder, total, since):
 
 def task_progress(task, status):
     step = status.get("step", "")
-    progress = {"step": step, "stage": "", "done": 0, "total": 0, "index": 0, "count": 0}
+    progress = {"step": step, "stage": "", "done": 0, "total": 0, "index": 0, "count": 0, "fraction": 0}
     if not step or status.get("status") not in ("running", "stopping", "stopped", "error"):
         return progress
     try:
@@ -135,23 +203,73 @@ def task_progress(task, status):
         progress["count"] = len(plan)
         progress["index"] = plan.index(step) + 1 if step in plan else 0
         latest = None
-        for folder, stage, current in _executors(task, step, config):
-            path = folder / "executor.json"
+        # Resumed samplers rebuild both the index and the selected rows.
+        # Do not show the previous run's final pass before its new index starts.
+        resume = step == "sample" and not config.get("rerun", True)
+        earliest = Path(task.config_file).stat().st_mtime_ns if resume else 0
+        for executor in _executors(task, step, config):
+            path = executor.folder / "executor.json"
             try:
                 info = path.stat()
             except FileNotFoundError:
                 continue
+            if info.st_mtime_ns < earliest:
+                continue
             if latest is None or info.st_mtime_ns >= latest[0].st_mtime_ns:
-                latest = info, path, stage, current
+                latest = info, path, executor
         if latest:
-            info, path, stage, current = latest
-            progress.update(step=current, stage=stage, index=plan.index(current) + 1 if current in plan else 0)
+            info, path, executor = latest
+            current = executor.step
+            progress.update(
+                step=current, stage=executor.label, fraction=executor.start,
+                index=plan.index(current) + 1 if current in plan else 0,
+            )
             total, skip_completed = _executor_info(path, info.st_mtime_ns, info.st_size)
             progress["total"] = total
             if total:
                 since = info.st_mtime_ns if not skip_completed and not config.get("rerun", True) else 0
-                progress["done"] = _done(path.parent / "completions", total, since)
+                done = _done(path.parent / "completions", total, since)
+                progress.update(done=done, fraction=min(1, executor.start + executor.weight * done / total))
     except (OSError, ValueError, TypeError, AttributeError):
         # Workers may still be writing executor.json or have no completions yet.
         pass
     return progress
+
+
+def progress_html(progress):
+    """A segmented overall meter and a separate counter for the active executor."""
+    step = STEP_NAMES.get(progress["step"], "准备任务")
+    index, count = progress["index"], progress["count"]
+    done, total = progress["done"], progress["total"]
+    overall = ""
+    if index and count:
+        fraction = progress.get("fraction", done / total if total else 0)
+        percent = round((index - 1 + fraction) * 100 / count, 2)
+        segments = []
+        for position in range(1, count + 1):
+            fill = fraction if position == index else int(position < index)
+            segments.append(f'<span><i style="width:{fill * 100:.3f}%"></i></span>')
+        overall = (
+            '<div class="progress-caption phase-caption">'
+            f'<span>第 {index} / {count} 阶段 · {step}</span><span>总进度 {int(percent)}%</span></div>'
+            f'<div class="phase-segments" role="progressbar" aria-label="总进度" aria-valuenow="{percent:.2f}">'
+            + "".join(segments) + "</div>"
+        )
+    caption = escape(progress["stage"] or ("准备子任务" if overall else step))
+    counter = f"已完成 {done:,} / {total:,} 个子任务" if total else ""
+    attrs = f'max="{total}" value="{done}"' if total else ""
+    return (
+        f'<div class="task-progress">{overall}<div class="progress-caption">'
+        f'<span>{caption}</span><span>{counter}</span></div>'
+        f'<progress aria-label="{caption}" {attrs}></progress></div>'
+    )
+
+
+PROGRESS_CSS = """
+.task-progress .phase-caption { font-weight: 550; color: var(--ink); }
+.task-progress .phase-caption span:last-child { color: var(--accent); }
+.phase-segments { display: flex; gap: 4px; margin-bottom: 7px; }
+.phase-segments > span { flex: 1; background: var(--line); border-radius: 6px; overflow: hidden; }
+.phase-segments i { display: block; height: 6px; background: var(--ring); border-radius: 6px; }
+.phase-segments ~ progress { height: 3px; opacity: .76; }
+"""

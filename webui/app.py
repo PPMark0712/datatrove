@@ -10,8 +10,10 @@ import gradio as gr
 from styles import CUSTOM_CSS
 from presentation import DATA, TASKS, brand, distribution_art, statistics_table, welcome
 from workbench_form import (
-    WorkbenchForm, active_stages, rate_label, sample_description, sampling_controls, score_kind,
+    ResultSampler, WorkbenchForm, active_stages, score_kind,
 )
+from record_stats import RecordStats, folder_stats
+from sampling import source_stats
 from preview import Preview, SCROLL_JS, new_preview
 from cleaning_audit import STAGES, exclusion_source
 from handlers import (
@@ -20,7 +22,7 @@ from handlers import (
 )
 from task_manager import (
     RUN_LOCK, Task, WORKSPACE_DIR, stage_upload, confirm_upload, cancel_upload,
-    create_sampling_task, sampling_source,
+    create_sampling_task,
     create_task_from_workspace, run_pipeline_async, rename_dataset,
     save_output_as_dataset, delete_task, list_tasks, validate_dataset_name,
 )
@@ -91,7 +93,18 @@ def build_app():
                 with gr.Column(visible=False) as task_panel:
                     with gr.Row(elem_classes="task-heading"):
                         task_status = gr.HTML(elem_id="task-status", min_width=0)
+                        edit_name = gr.Button("重命名", size="sm", scale=0, min_width=74, elem_id="edit-task")
                         refresh_task = gr.Button("刷新状态", size="sm", scale=0, min_width=86)
+                        delete_job = gr.Button("删除任务", size="sm", scale=0, min_width=82, elem_id="delete-task")
+                    with gr.Row(visible=False, elem_classes="name-actions", elem_id="edit-task-name") as name_editor:
+                        task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
+                        rename_job = gr.Button("保存名称", variant="primary", scale=1)
+                        cancel_name = gr.Button("取消", scale=1)
+                    with gr.Group(visible=False) as delete_dialog:
+                        gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
+                        with gr.Row():
+                            confirm_delete = gr.Button("确认删除", variant="stop")
+                            cancel_delete = gr.Button("取消")
                     with gr.Tabs(elem_classes="task-tabs") as task_tabs:
                         with gr.Tab("配置与运行", id="config", render_children=True):
                             task_input_info = gr.HTML()
@@ -124,8 +137,8 @@ def build_app():
                                 plot = gr.Button("绘制分布")
                                 score_plot = gr.Plot(show_label=False)
                             with gr.Column(visible=False, elem_id="resample") as sample_section:
-                                sample_heading = gr.HTML()
-                                result_method, result_rate, result_note = sampling_controls()
+                                gr.HTML("<h3>从已有任务采样</h3>")
+                                sampler = ResultSampler()
                                 sample_now = gr.Button("新建采样任务", variant="primary")
                             result_stats = gr.HTML(visible=False, elem_classes="stats-table")
                             with gr.Column(visible=False, elem_id="cleaning-audit") as audit_section:
@@ -137,16 +150,6 @@ def build_app():
                         with gr.Tab("运行日志", id="logs", render_children=True):
                             gr.Markdown("每 3 秒更新运行状态与最近日志。切换任务不会中断处理。", elem_classes="helper")
                             logs = gr.Textbox(label="运行日志", lines=20, max_lines=24, interactive=False, elem_classes="log-area")
-                        with gr.Tab("任务管理", id="manage", render_children=True):
-                            with gr.Row(elem_classes="name-actions"):
-                                task_new_name = gr.Textbox(label="任务名称", scale=5, max_lines=1)
-                                rename_job = gr.Button("重命名", scale=1)
-                                delete_job = gr.Button("删除任务", variant="stop", scale=1)
-                            with gr.Group(visible=False) as delete_dialog:
-                                gr.Markdown("删除后将移除此任务的输入副本、日志和结果。原始数据集保留。")
-                                with gr.Row():
-                                    confirm_delete = gr.Button("确认删除", variant="stop")
-                                    cancel_delete = gr.Button("取消")
         # Modal is a sibling of the workspace, never a child of a clipped sidebar.
         with gr.Column(visible=False, elem_id="dataset-modal") as add_dialog:
             with gr.Column(elem_id="dataset-dialog-card", min_width=0):
@@ -164,23 +167,32 @@ def build_app():
         timer = gr.Timer(3)
         all_score_choices = score_type.choices
 
-        def score_options(config):
-            kind = score_kind(config)
+        def score_options(kinds, components):
             choices = [choice for choice in all_score_choices
-                       if (kind == "fcd" and choice[1] == "fcd")
-                       or (kind == "cdf_gc" and choice[1].startswith("gc:"))]
+                       if ("fcd" in kinds and choice[1] == "fcd")
+                       or ("cdf_gc" in kinds and choice[1].startswith("gc:")
+                           and (components or choice[1] == "gc:score"))]
             return gr.update(choices=choices, value=choices[0][1] if choices else None, visible=len(choices) > 1)
+
+        def sample_view(task, stats, reset):
+            if not reset:
+                return [gr.skip()] * (2 + len(sampler.outputs))
+            choices = [(f'{t["display_name"]} · #{t["task_id"][5:]}', t["task_id"])
+                       for t in list_tasks() if t["status"] == "completed"] if task else []
+            return [gr.update(visible=bool(task) and stats.docs > 0),
+                    gr.update(choices=choices, value=task.task_id if task else None),
+                    *sampler.updates(stats, task.load_config() if task else {})]
 
         selection = [current_dataset, current_task, current_mode]
         task_outputs = [
             task_status, logs, result_summary, result_stats, start, resume, stop, download, save, last_status,
-            score_section, delete_job, score_type, rerun_ack, sample_section, sample_heading, result_method,
-            result_rate, result_note, *form.outputs, audit_section, audit_stage,
+            score_section, delete_job, score_type, rerun_ack, sample_section, sampler.source,
+            *sampler.outputs, *form.outputs, audit_section, audit_stage,
             audit_preview.section, *audit_preview.outputs, result_preview.section, *result_preview.outputs,
         ]
         view_outputs = [
             datasets, tasks, create_task, idle_panel, dataset_panel, task_panel, dataset_header, dataset_new_name,
-            task_new_name, task_input_info, download_file, score_plot, delete_dialog, delete_target, save_dialog,
+            name_editor, task_new_name, task_input_info, download_file, score_plot, delete_dialog, delete_target, save_dialog,
             dataset_preview.section, *dataset_preview.outputs, *task_outputs,
         ]
 
@@ -192,13 +204,14 @@ def build_app():
             values = task_drafts.get(task.task_id) if task else None
             if not values:
                 values = config_values(task)
-            sampling = config.get("steps") == ["sample"]
+            sampling = bool(config.get("source_task"))
             summary, stats, output = result_view(task) if task else ("", [], 0)
             stages = active_stages(config) if done else []
-            kind = sampling_source(task) if done else ""
-            score_count = scored_rows(stats)
-            heading = (f'<h3>从评分结果采样</h3><p class="muted">使用采样前的 {score_count:,} 条已评分文档。'
-                       '新任务独立保存，原结果保持不变。</p>') if kind else ""
+            population = source_stats(task) if done else RecordStats()
+            kinds = set(population.scores)
+            if scored_rows(stats) and score_kind(config) != "none":
+                kinds.add(score_kind(config))
+            inputs = folder_stats(task.input_dir) if task else RecordStats()
             return [
                 status_html(task, state) if task else "", task.get_log() if task else "", summary,
                 gr.update(value=statistics_table(stats), visible=done),
@@ -207,14 +220,12 @@ def build_app():
                 gr.update(visible=status in ("error", "stopped"), interactive=not busy),
                 gr.update(visible=busy, interactive=status == "running"),
                 gr.update(interactive=done and bool(output)), gr.update(interactive=done and bool(output)), state,
-                gr.update(visible=bool(score_count)), gr.update(interactive=not busy),
-                score_options(config) if reset else gr.skip(),
+                gr.update(visible=bool(kinds)), gr.update(interactive=not busy),
+                score_options(kinds, population.gc_components or "cdf_gc" in config.get("steps", []))
+                if reset else gr.skip(),
                 gr.update(value=False, visible=bool(task) and status != "created" and not busy) if reset else gr.skip(),
-                gr.update(visible=bool(kind)), heading,
-                gr.update(visible=kind == "fcd", value="cdf") if reset else gr.skip(),
-                gr.update(label=rate_label(kind), value=0.2) if reset else gr.skip(),
-                sample_description(kind, "cdf", 0.2) if reset else gr.skip(),
-                *form.updates(values, busy, sampling, restore),
+                *sample_view(task if done else None, population, reset),
+                *form.updates(values, busy, sampling, restore, inputs),
                 gr.update(visible=bool(stages)),
                 gr.update(choices=[(STAGES[key], key) for key in stages], value=stages[0] if stages else None)
                 if reset else gr.skip(),
@@ -235,9 +246,8 @@ def build_app():
             if task:
                 config = task.load_config()
                 source = "输入副本"
-                if config.get("steps") == ["sample"]:
-                    kind = "FCD" if score_kind(config) == "fcd" else "CDF-GC"
-                    source = f'{kind} 评分副本 · 来自任务 {escape(config["source_task"][5:])}'
+                if config.get("source_task"):
+                    source = f'采样副本 · 来自任务 {escape(config["source_task"][5:])}'
                 info = f'<div class="input-summary">{source} · {task.count_input_rows():,} 条文档 · {task.count_input_files()} 个文件</div>'
             return [
                 gr.update(choices=dataset_choices(), value=ds if mode == "dataset" else None),
@@ -245,7 +255,7 @@ def build_app():
                 gr.update(interactive=bool(ds) and mode == "dataset"),
                 gr.update(visible=mode == "idle"), gr.update(visible=mode == "dataset"),
                 gr.update(visible=mode == "task"), header, ds,
-                task.get_display_name() if task else "", info,
+                gr.update(visible=False), task.get_display_name() if task else "", info,
                 gr.update(value=None, visible=False), None, gr.update(visible=False), "", gr.update(visible=False),
                 *dataset_preview.reset(), *task_view(task, state, task_drafts, restore=True),
             ]
@@ -270,10 +280,11 @@ def build_app():
         def remember_config(tid, task_drafts, *values):
             task = Task(tid) if tid else None
             busy = task and task.get_status().get("status") in ("running", "stopping")
-            sampling = task and task.load_config().get("steps") == ["sample"]
+            sampling = task and bool(task.load_config().get("source_task"))
             if tid and not busy:
                 task_drafts = {**task_drafts, tid: list(values)}
-            return [task_drafts, *form.updates(values, busy, sampling)]
+            stats = folder_stats(task.input_dir) if task else RecordStats()
+            return [task_drafts, *form.updates(values, busy, sampling, stats=stats)]
 
         gr.on([control.input for control in form.inputs], remember_config,
               [current_task, drafts, *form.inputs], [drafts, *form.outputs],
@@ -331,10 +342,18 @@ def build_app():
             if not name.strip():
                 raise gr.Error("任务名称不能为空")
             Task(tid).set_display_name(name)
-            gr.Info("任务已重命名")
-            return status_html(Task(tid)), gr.update(choices=task_choices(), value=tid), name.strip()
+            gr.Info("任务已重命名", duration=2)
+            return status_html(Task(tid)), gr.update(choices=task_choices(), value=tid), name.strip(), gr.update(visible=False)
 
-        rename_job.click(rename_task, [current_task, task_new_name], [task_status, tasks, task_new_name])
+        edit_name.click(lambda tid: (gr.update(visible=True), Task(tid).get_display_name()),
+                        current_task, [name_editor, task_new_name], concurrency_id="view-state",
+                        show_progress="hidden").success(fn=None, js="""() => requestAnimationFrame(() => {
+                            const field = document.querySelector('#edit-task-name textarea, #edit-task-name input');
+                            field?.focus(); field?.select();
+                        })""")
+        cancel_name.click(lambda: gr.update(visible=False), outputs=name_editor, show_progress="hidden")
+        gr.on([rename_job.click, task_new_name.submit], rename_task, [current_task, task_new_name],
+              [task_status, tasks, task_new_name, name_editor], concurrency_id="view-state", show_progress="hidden")
         delete_job.click(lambda tid: (gr.update(visible=True), tid), current_task, [delete_dialog, delete_target],
                          concurrency_id="view-state")
         cancel_delete.click(lambda: (gr.update(visible=False), ""), outputs=[delete_dialog, delete_target],
@@ -362,37 +381,43 @@ def build_app():
                 raise gr.Error("请先勾选确认替换旧结果")
             task = Task(tid)
             try:
-                config = make_config(*values, previous=task.load_config())
+                config = make_config(*values, previous=task.load_config(), stats=folder_stats(task.input_dir))
                 run_pipeline_async(task, config, config["workers"])
             except ValueError as exc:
                 raise gr.Error(str(exc)) from exc
-            gr.Info("任务已启动")
+            gr.Info("任务已启动", duration=2)
 
         show_view(start.click(start_task, [current_task, rerun_ack, *form.inputs],
                               concurrency_id="view-state"))
 
-        def describe_sampling(tid, method, rate):
-            kind = score_kind(Task(tid).load_config()) if tid else "none"
-            return sample_description(kind, method, rate)
+        def describe_sampling(tid, *values):
+            if not tid:
+                return [gr.skip()] * len(sampler.outputs)
+            task = Task(tid)
+            return sampler.updates(source_stats(task), task.load_config(), values or None)
 
-        gr.on([result_method.input, result_rate.input], describe_sampling,
-              [current_task, result_method, result_rate], result_note, show_progress="hidden",
+        sampler.source.input(describe_sampling, sampler.source, sampler.outputs,
+                             show_progress="hidden", concurrency_id="view-state")
+        gr.on([field.input for field in [*sampler.params, sampler.count]], describe_sampling,
+              [sampler.source, *sampler.inputs], sampler.outputs, show_progress="hidden",
               concurrency_id="view-state", trigger_mode="always_last")
 
-        def launch_sample(tid, method, rate):
+        def launch_sample(tid, method, rate, kind=None, unit=None, direction="high", hard_ratio=0.5,
+                          seed=42, count_tokens=False, tokenizer_path=""):
             if not tid:
-                raise gr.Error("请先选择已评分的任务")
+                raise gr.Error("请先选择来源任务")
             try:
                 with RUN_LOCK:
-                    task = create_sampling_task(Task(tid), method, rate)
+                    task = create_sampling_task(Task(tid), method, rate, kind, unit, direction,
+                                                hard_ratio, seed, count_tokens, tokenizer_path)
                     config = task.load_config()
                     run_pipeline_async(task, config, config["workers"])
             except (OSError, ValueError) as exc:
                 raise gr.Error(str(exc)) from exc
-            gr.Info("已创建独立采样任务，原评分结果已保留")
+            gr.Info("已创建独立采样任务，原任务结果已保留", duration=2)
             return "", task.task_id, "task"
 
-        show_view(sample_now.click(launch_sample, [current_task, result_method, result_rate],
+        show_view(sample_now.click(launch_sample, [sampler.source, *sampler.inputs],
                                    selection, concurrency_id="view-state"))
 
         def resume_task(tid, task_drafts):

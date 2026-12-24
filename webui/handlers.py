@@ -6,6 +6,9 @@ from pathlib import Path
 import gradio as gr
 
 from workbench_form import active_stages, score_kind
+from task_progress import STEP_NAMES, progress_html as progress_html
+from record_stats import folder_stats
+from sampling import METHODS, SCORES, sampling_folder
 from workbench_form import config_controls as config_controls, config_hint as config_hint
 from workbench_form import config_values as config_values, make_config as make_config
 from task_manager import Task, list_tasks, list_workspace_datasets, load_scores, plot_score_distribution, count_jsonl_rows
@@ -14,10 +17,6 @@ from task_manager import Task, list_tasks, list_workspace_datasets, load_scores,
 STATUS_NAMES = {
     "created": "待配置", "running": "运行中", "stopping": "停止中",
     "completed": "已完成", "error": "失败", "stopped": "已停止", "unknown": "未知",
-}
-STEP_NAMES = {
-    "split": "输入分片", "data_clean": "数据清洗", "calc_fcd": "FCD 评分",
-    "calc_cdf_gc": "CDF-GC 评分", "sample": "采样", "merge_output": "整理结果",
 }
 
 
@@ -40,27 +39,6 @@ def next_dataset_name():
 
 def row_count(paths):
     return count_jsonl_rows(paths)
-
-
-def progress_html(progress):
-    step = STEP_NAMES.get(progress["step"], "准备任务")
-    labels = []
-    if progress["index"] and progress["count"] > 1:
-        labels.append(f'第 {progress["index"]} / {progress["count"]} 步')
-    labels.append(step)
-    if progress["stage"]:
-        labels.append(progress["stage"])
-    caption = escape(" · ".join(labels))
-    done, total = progress["done"], progress["total"]
-    counter = f"已完成 {done:,} / {total:,} 个子任务" if total else ""
-    # The executor publishes its task count after initialization. Until then the
-    # native progress element has no value, so it announces no false percentage.
-    attrs = f'max="{total}" value="{done}"' if total else ""
-    return (
-        '<div class="task-progress"><div class="progress-caption">'
-        f'<span>{caption}</span><span>{counter}</span></div>'
-        f'<progress aria-label="{caption}" {attrs}></progress></div>'
-    )
 
 
 def status_html(task, status=None):
@@ -107,7 +85,8 @@ def result_view(task):
         }
         return messages.get(state, "任务完成后，将在这里展示输出、过滤统计和下载入口。"), [], 0
     total = task.count_input_rows()
-    output = row_count(Path(task.output_dir).glob("*.jsonl"))
+    result = folder_stats(task.output_dir)
+    output = result.docs
     config = task.load_config()
     stats = [["输入", total]]
     clean = Path(task.work_dir) / "data_clean"
@@ -126,14 +105,15 @@ def result_view(task):
     if "cdf_gc" in config.get("steps", []):
         folder = Path(task.work_dir) / "cdf_gc/1_gc_data/6_normalized_gc"
         stats.append([SCORE_LABELS["cdf_gc"], row_count(folder.glob("*.jsonl"))])
-    if config.get("steps") == ["sample"]:
-        scored = total
-        stats.append([SCORE_LABELS[score_kind(config)], scored])
+    if config.get("source_task") and score_kind(config) in SCORE_LABELS:
+        stats.append([SCORE_LABELS[score_kind(config)], total])
     stats.append(["最终输出", output])
     removed = max(total - output, 0)
     retention = f"{output / total:.1%}" if total else "—"
-    metrics = [("输入记录", f"{total:,}"), ("最终输出", f"{output:,}"),
-               ("减少记录", f"{removed:,}"), ("保留率", retention)]
+    before = folder_stats(sampling_folder(task))
+    tokens = result.tokens if output else (0 if before.tokens is not None else None)
+    volume = ("输出 Token", f"{tokens:,}") if tokens is not None else ("减少文档", f"{removed:,}")
+    metrics = [("输入文档", f"{total:,}"), ("输出文档", f"{output:,}"), volume, ("文档保留率", retention)]
     summary = '<dl class="result-metrics">' + "".join(
         f"<div><dt>{label}</dt><dd>{value}</dd></div>" for label, value in metrics
     ) + "</dl>"
@@ -141,15 +121,30 @@ def result_view(task):
         summary += "<p>任务已完成，没有记录通过过滤或采样。</p>"
     gc = config.get("gc_params", {})
     sample = config.get("sample", {})
-    if "cdf_gc" in config.get("steps", []) and not gc.get("score_only"):
-        sample = gc
-    if sample and score_kind(config) == "cdf_gc":
-        summary += (f'<p>CDF-GC 目标采样率 {sample.get("sample_rate", 0.2):.0%}（按 token 数）。'
-                    '上方保留率按输入文档数计算。</p>')
-    elif sample and scored:
-        summary += (f'<p>采样策略 {escape(str(sample["method"])).upper()} · '
-                    f'目标采样率 {sample["sample_rate"]:.0%} · 实际采样率 {output / scored:.1%}'
-                    f'（{output:,} / {scored:,} 条已打分记录）</p>')
+    if "cdf_gc" in config.get("steps", []) and not gc.get("score_only") and not sample:
+        sample = {"unit": "token", "sample_rate": gc.get("sample_rate", 0.2),
+                  "method": "hard_cdf", "score_source": "cdf_gc"}
+    token_text = f"{tokens:,}" if tokens is not None else "未计算"
+    if sample:
+        method = sample["method"]
+        label = METHODS[method]
+        if method != "random":
+            label = f'{SCORES[sample.get("score_source", score_kind(config))]} · {label}'
+        if method in ("hard", "hard_cdf"):
+            label += " · 低分优先" if sample.get("direction") == "low" else " · 高分优先"
+        if method == "hard_cdf" and "hard_ratio" in sample:
+            label += f'（Hard 份额 {sample["hard_ratio"] * 100:g}%）'
+        by_token = sample.get("unit") == "token"
+        base, kept = (before.tokens, tokens) if by_token else (before.docs, output)
+        actual = f"{kept / base:.1%}" if base and kept is not None else "—"
+        unit = " Token 数" if by_token else "文档数"
+        summary += (f'<p>{label} · 目标采样率 {sample["sample_rate"] * 100:g}%（按{unit}）'
+                    f' · 实际采样率 {actual}</p>')
+        token_summary = f"{before.tokens:,} → {token_text}" if before.tokens is not None else "未计算"
+        summary += (f'<p class="volume">采样前 → 采样后　文档 {before.docs:,} → {output:,}'
+                    f'　·　Token {token_summary}</p>')
+    elif tokens is None:
+        summary += '<p class="volume">Token 未计算</p>'
     return summary, stats, output
 
 
