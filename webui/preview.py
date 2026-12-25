@@ -38,6 +38,27 @@ def next_record(state):
     return None
 
 
+def summary_row(item, number, audit=None, path=None):
+    if audit:
+        item["metadata"] = audit_metadata(item, path, audit)
+    metadata = item.get("metadata", {})
+    summary = json.dumps(metadata, ensure_ascii=False)
+    if isinstance(metadata, dict):
+        score = metadata.get("fcd_score")
+        if isinstance(score, (int, float)):
+            summary = f"FCD {score:.4f} · {summary}"
+        elif isinstance(metadata.get("gc_score"), (int, float)):
+            summary = f'GC {metadata["gc_score"]:.4f} · {summary}'
+        elif "normalized_gc" in metadata:
+            summary = "GC " + json.dumps(metadata["normalized_gc"], ensure_ascii=False)
+        elif "language" in metadata:
+            summary = f'{metadata["language"]} · {summary}'
+    values = [str(item.get("id", number)), str(item.get("text", "")), summary]
+    if audit:
+        values.insert(2, metadata["filter_reason_description"])
+    return [v[:160] + "…" if len(v) > 160 else v for v in values]
+
+
 def load_page(state):
     if not state or not state["more"] or len(state["rows"]) >= MAX_ROWS:
         return state
@@ -49,25 +70,7 @@ def load_page(state):
             state["more"] = False
             break
         line, location = record
-        item = json.loads(line)
-        if state.get("audit"):
-            item["metadata"] = audit_metadata(item, location[0], state["audit"])
-        metadata = item.get("metadata", {})
-        summary = json.dumps(metadata, ensure_ascii=False)
-        if isinstance(metadata, dict):
-            score = metadata.get("fcd_score")
-            if isinstance(score, (int, float)):
-                summary = f"FCD {score:.4f} · {summary}"
-            elif isinstance(metadata.get("gc_score"), (int, float)):
-                summary = f'GC {metadata["gc_score"]:.4f} · {summary}'
-            elif "normalized_gc" in metadata:
-                summary = "GC " + json.dumps(metadata["normalized_gc"], ensure_ascii=False)
-            elif "language" in metadata:
-                summary = f'{metadata["language"]} · {summary}'
-        values = [str(item.get("id", len(state["rows"]) + 1)), str(item.get("text", "")), summary]
-        if state.get("audit"):
-            values.insert(2, item["metadata"]["filter_reason_description"])
-        state["rows"].append([v[:160] + "…" if len(v) > 160 else v for v in values])
+        state["rows"].append(summary_row(json.loads(line), len(state["rows"]) + 1, state.get("audit"), location[0]))
         state["locations"].append(location)
     # Probe just one following record, without parsing or retaining its contents.
     cursor = state["file"], state["offset"]
@@ -76,45 +79,76 @@ def load_page(state):
     return state
 
 
-def read_detail(state, index):
-    path, offset = state["locations"][index]
+def read_record(path, offset):
     with open(path, "rb") as source:
         source.seek(offset)
-        item = json.loads(source.readline())
+        return json.loads(source.readline())
+
+
+def read_detail(state, index):
+    path, offset = state["locations"][index]
+    item = read_record(path, offset)
     if state.get("audit"):
         item["metadata"] = audit_metadata(item, path, state["audit"])
-    return (f'ID: {item.get("id", index + 1)}\n\n{item.get("text", "")}',
+    return (f'ID: {item.get("id", state.get("start", 0) + index + 1)}\n\n{item.get("text", "")}',
             json.dumps(item.get("metadata", {}), ensure_ascii=False, indent=4))
 
 
-class Preview:
-    def __init__(self, name, visible=True, audit=False):
+class PreviewTable:
+    def __init__(self, name):
         self.name = name
         self.state = gr.State(None)
-        with gr.Accordion("被清洗内容 · 至多 100 行" if audit else "数据预览 · 至多 100 行", open=False, visible=visible,
+
+    def build_table(self, audit=False):
+        headers = ["ID", "正文", "清洗原因", "元数据"] if audit else ["ID", "正文", "元数据"]
+        self.table = gr.Dataframe(
+            value=[], headers=headers, datatype=["str"] * len(headers),
+            interactive=False, wrap=True, max_height=320, max_chars=160,
+            column_widths=["100px", "45%", "180px", "150px"] if audit else ["100px", "65%", "150px"],
+            elem_classes="preview-table")
+
+    def build_detail(self):
+        with gr.Column(visible=False, elem_id=f"{self.name}-detail") as self.detail_panel:
+            self.detail = gr.Textbox(label="记录正文", lines=6, max_lines=12,
+                                     interactive=False, buttons=["copy"])
+            self.metadata = gr.Code(label="元数据", language="json", lines=3, max_lines=14,
+                                     interactive=False, wrap_lines=True, buttons=["copy"])
+        self.detail_outputs = [self.detail_panel, self.detail, self.metadata]
+
+    def reset(self, visible=True):
+        return [gr.update(open=False, visible=visible)] + self.cleared()
+
+    def bind_detail(self):
+        def detail(state, event: gr.SelectData):
+            if not state or not 0 <= event.index[0] < len(state["locations"]):
+                return gr.update(visible=False), "", ""
+            try:
+                text, metadata = read_detail(state, event.index[0])
+                return gr.update(visible=True), text, metadata
+            except (OSError, ValueError, UnicodeError) as exc:
+                raise gr.Error(f"记录加载失败：{exc}") from exc
+
+        self.table.select(detail, self.state, self.detail_outputs,
+                          show_progress="hidden", concurrency_id="view-state").success(
+            fn=None, js=f"() => requestAnimationFrame(() => document.getElementById('{self.name}-detail')?.scrollIntoView({{block: 'nearest'}}))")
+
+
+class Preview(PreviewTable):
+    def __init__(self, name, visible=True):
+        super().__init__(name)
+        with gr.Accordion("数据预览 · 至多 100 行", open=False, visible=visible,
                           elem_id=f"{name}-preview") as self.section:
             gr.Markdown(HINT)
-            self.table = gr.Dataframe(
-                value=[], headers=["ID", "正文", "清洗原因", "元数据"] if audit else ["ID", "正文", "元数据"], datatype=["str"] * (4 if audit else 3),
-                interactive=False, wrap=True, max_height=320, max_chars=160,
-                column_widths=["100px", "45%", "180px", "150px"] if audit else ["100px", "65%", "150px"], elem_classes="preview-table")
+            self.build_table()
             self.status = gr.Markdown("")
             self.more = gr.Button("… 加载下 20 行", size="sm", visible=False,
                                   elem_id=f"{name}-preview-more")
-            with gr.Column(visible=False, elem_id=f"{name}-detail") as self.detail_panel:
-                self.detail = gr.Textbox(label="记录正文", lines=6, max_lines=12,
-                                         interactive=False, buttons=["copy"])
-                self.metadata = gr.Code(label="元数据", language="json", lines=3, max_lines=14,
-                                         interactive=False, wrap_lines=True, buttons=["copy"])
-        self.detail_outputs = [self.detail_panel, self.detail, self.metadata]
+            self.build_detail()
         self.outputs = [self.state, self.table, self.status, self.more] + self.detail_outputs
 
     @staticmethod
     def cleared():
         return [None, [], "", gr.update(visible=False), gr.update(visible=False), "", ""]
-
-    def reset(self, visible=True):
-        return [gr.update(open=False, visible=visible)] + self.cleared()
 
     @staticmethod
     def page(state):
@@ -146,17 +180,7 @@ class Preview:
         self.more.click(self.page, self.state, self.outputs, **options).then(
             fn=None, js=f"() => window.__previewScroll?.finish('{self.name}')")
 
-        def detail(state, event: gr.SelectData):
-            if not state or not 0 <= event.index[0] < len(state["locations"]):
-                return gr.update(visible=False), "", ""
-            try:
-                text, metadata = read_detail(state, event.index[0])
-                return gr.update(visible=True), text, metadata
-            except (OSError, ValueError, UnicodeError) as exc:
-                raise gr.Error(f"记录加载失败：{exc}") from exc
-
-        self.table.select(detail, self.state, self.detail_outputs, **options).success(
-            fn=None, js=f"() => requestAnimationFrame(() => document.getElementById('{self.name}-detail')?.scrollIntoView({{block: 'nearest'}}))")
+        self.bind_detail()
 
 
 SCROLL_JS = """() => {

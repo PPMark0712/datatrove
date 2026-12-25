@@ -353,6 +353,45 @@ footer { display: none !important; }
     display: -webkit-box !important; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 40px; overflow: hidden;
 }
 .preview-table .body-cell:focus-within { outline: 2px solid var(--ring); outline-offset: -2px; }
+#audit-filters, #audit-pages {
+    align-items: center !important; gap: 8px !important; color: var(--dim); font-size: 13px;
+}
+#audit-reason-label { flex: 0 0 64px !important; color: var(--ink); font-weight: 550; }
+#audit-filters .form { flex: 1 1 260px !important; }
+#audit-reasons, #audit-page { padding: 0 !important; border: 0 !important; }
+#audit-reasons .wrap-inner {
+    box-sizing: border-box; border: 1px solid var(--line); background: var(--surface); border-radius: 8px;
+    padding: 4px 10px; min-height: 38px; gap: 5px; max-height: 128px; overflow-y: auto;
+}
+#audit-reasons .wrap-inner:focus-within { border-color: var(--ring); }
+#audit-reasons input:focus-visible { outline: none !important; }
+#audit-reasons .wrap-inner:not(:has(.token)):not(:focus-within) .secondary-wrap::before {
+    content: "全部原因（可多选）"; color: var(--dim); position: absolute; pointer-events: none;
+}
+#audit-reasons .token {
+    background: var(--tint); color: var(--accent); box-shadow: none; padding: 4px 8px; border-radius: 5px;
+}
+#audit-reasons [role=option] { font-variant-numeric: tabular-nums; }
+#audit-reasons [role=option] .inner-item {
+    display: inline-grid; place-items: center; height: 16px; width: 16px; box-sizing: border-box;
+    border: 1px solid var(--stroke); border-radius: 4px; margin-right: 6px; visibility: visible;
+    background: var(--surface); color: transparent; font-size: 12px;
+}
+#audit-reasons [role=option][aria-selected=true] .inner-item {
+    background: var(--accent); border-color: var(--accent); color: var(--surface);
+}
+#audit-status, #audit-pages { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+#audit-status strong { color: var(--accent); font-weight: 650; }
+#audit-pages { justify-content: flex-end; }
+#audit-pages .form { flex: 0 0 62px !important; min-width: 0 !important; }
+#audit-pages button { min-height: 34px; padding: 6px 10px; font-size: 13px; }
+#audit-pages button:disabled { opacity: .5; cursor: default; }
+#audit-page input {
+    height: 34px; padding: 0 4px; text-align: center; appearance: textfield; background: var(--surface);
+    border: 1px solid var(--line); border-radius: 7px; font-size: 14px;
+}
+#audit-page input::-webkit-inner-spin-button, #audit-page input::-webkit-outer-spin-button { appearance: none; }
+#audit-page-count { flex: 0 0 auto !important; width: auto !important; white-space: nowrap; }
 #dataset-modal {
     position: fixed !important; inset: 0; z-index: 100; width: 100vw; height: 100dvh;
     background: #10273557; backdrop-filter: blur(3px); box-sizing: border-box; padding: 16px;
@@ -427,6 +466,11 @@ footer { display: none !important; }
     .task-tabs .tab-wrapper, .task-tabs .tab-container { height: 40px; }
     .task-tabs .tab-container button { font-size: 13px; padding: 12px 8px; height: 40px; }
     .rule-card, #resample, #cleaning-audit { padding: 12px; }
+    #audit-reason-label { flex-basis: 100% !important; }
+    #audit-filters .form { flex-basis: 100% !important; }
+    #audit-pages { gap: 6px !important; }
+    #audit-page-size { flex-basis: calc(100% - 160px) !important; }
+    #audit-pages button { min-width: 62px !important; }
     .status-line strong { font-size: 18px; }
     #worker-field > :first-child { margin-right: 8px; }
     .result-metrics { gap: 8px; }

@@ -14,8 +14,9 @@ from workbench_form import (
 )
 from record_stats import RecordStats, folder_stats
 from sampling import source_stats
-from preview import Preview, SCROLL_JS, new_preview
-from cleaning_audit import STAGES, exclusion_source
+from preview import Preview, SCROLL_JS
+from audit_preview import AuditPreview
+from cleaning_audit import STAGES
 from handlers import (
     config_values, dataset_choices, task_choices, next_dataset_name,
     status_html, result_view, scored_rows, make_config, plot_scores,
@@ -146,7 +147,7 @@ def build_app():
                                         '采样未选中的文档不计入清洗。</p>')
                                 audit_stage = gr.Radio(choices=[(label, key) for key, label in STAGES.items()],
                                                        value="language", label="清洗阶段", show_label=False)
-                                audit_preview = Preview("audit", audit=True)
+                                audit_preview = AuditPreview()
                         with gr.Tab("运行日志", id="logs", render_children=True):
                             gr.Markdown("每 3 秒更新运行状态与最近日志。切换任务不会中断处理。", elem_classes="helper")
                             logs = gr.Textbox(label="运行日志", lines=20, max_lines=24, interactive=False, elem_classes="log-area")
@@ -469,19 +470,7 @@ def build_app():
         result_preview.bind(
             lambda ds, tid, mode: Task(tid).output_dir
             if tid and mode == "task" and Task(tid).get_status().get("status") == "completed" else None, selection)
-        audit_preview.bind(
-            lambda tid, stage: exclusion_source(Task(tid).work_dir, stage)
-            if tid and Task(tid).get_status().get("status") == "completed" else None,
-            [current_task, audit_stage])
-        def switch_audit_stage(tid, stage):
-            if not tid or Task(tid).get_status().get("status") != "completed":
-                return audit_preview.reset(False)
-            page = audit_preview.page(new_preview(exclusion_source(Task(tid).work_dir, stage)))
-            return [gr.update(open=True)] + page[:4] + audit_preview.cleared()[4:]
-
-        audit_stage.input(switch_audit_stage, [current_task, audit_stage],
-                          [audit_preview.section] + audit_preview.outputs,
-                          show_progress="hidden", concurrency_id="view-state")
+        audit_preview.bind(current_task, audit_stage)
         app.load(fn=None, js=SCROLL_JS)
 
         def download_result(tid):

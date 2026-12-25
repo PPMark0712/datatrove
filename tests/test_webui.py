@@ -324,6 +324,62 @@ def test_cleaning_audit_empty_output_and_stage_reset(task):
     assert page[0]["open"] and not page[1]["rows"]
 
 
+def test_audit_filters_paging_and_detail_are_page_local(task, monkeypatch):
+    import json
+    import audit_preview
+    from preview import read_detail
+
+    task.save_config({"steps": ["data_clean"]})
+    task.set_status("completed")
+    path = Path(task.work_dir) / "data_clean/2_quality_filter/zh/removed/mixed.jsonl"
+    path.parent.mkdir(parents=True)
+    reasons = ["dup_line_frac"] * 120 + ["gopher_short_doc"] * 22 + ["short_line_ratio"] * 3
+    with path.open("w", encoding="utf-8") as f:
+        for i, reason in enumerate(reasons):
+            row = {"text": f"record {i} " + "内容" * 200, "metadata": {"filter_reason": reason}}
+            print(json.dumps(row, ensure_ascii=False), file=f)
+
+    ui = webapp.build_app()
+    callback = next(fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "switch_audit_stage")
+    first = callback.fn(task.task_id, "quality")
+    assert len(first) == len(callback.outputs)
+    assert len(first[1]["rows"]) == 20 and first[1]["pages"] == 8
+    assert audit_preview.reason_choices(first[1]["counts"]) == [
+        ("重复行比例过高（120 条）", "dup_line_frac"),
+        ("文档词数不足（22 条）", "gopher_short_doc"),
+        ("短行比例过高（3 条）", "short_line_ratio"),
+    ]
+
+    reads = []
+    read = audit_preview.read_record
+
+    def tracked_read(filename, offset):
+        reads.append(offset)
+        return read(filename, offset)
+
+    monkeypatch.setattr(audit_preview, "read_record", tracked_read)
+    selected = ["gopher_short_doc", "short_line_ratio"]
+    apply = next(fn.fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "page"
+                 and len(fn.inputs) == 3 and getattr(fn.inputs[-1], "elem_id", "") == "audit-reasons")
+    filtered = apply(task.task_id, "quality", selected)
+    assert filtered[0]["total"] == 25 and len(reads) == 20
+    assert filtered[0]["rows"][0][1].startswith("record 120 ")
+    assert filtered[0]["rows"][0][1].endswith("…")
+    reads.clear()
+    next_page = next(fn.fn for fn in ui.fns.values() if fn.fn and fn.fn.__name__ == "next_page")
+    last = next_page(filtered[0])
+    state = last[0]
+    assert len(reads) == len(state["locations"]) == len(state["rows"]) == 5
+    assert "第 21–25 条" in last[3] and last[-3]["visible"] is False
+    assert state["rows"][2][0] == "23"
+    assert state["rows"][2][2] == "短行比例过高"
+    body, meta = read_detail(state, 2)
+    assert body == "ID: 23\n\nrecord 142 " + "内容" * 200
+    assert json.loads(meta)["filter_reason"] == "short_line_ratio"
+    assert next_page(None)[0] is None
+    assert callback.fn(task.task_id, "language")[1]["reasons"] == []
+
+
 def test_new_exclusions_have_persisted_reasons():
     from datatrove.data import Document
     from scripts.data_clean.data_cleaning import AuditedLanguageFilter, duplicate_output_adapter

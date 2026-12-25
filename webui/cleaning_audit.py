@@ -14,12 +14,12 @@ REASONS = {
     "gopher_too_many_hashes": "井号比例过高", "gopher_too_many_ellipsis": "省略号比例过高",
     "gopher_too_many_bullets": "项目符号行过多", "gopher_too_many_end_ellipsis": "省略号结尾行过多",
     "dup_para_frac": "重复段落比例过高", "dup_para_char_frac": "重复段落字符比例过高",
-    "dup_line_frac": "重复行比例过高", "dup_line_char_frac": "重复行字符比例过高",
+    "dup_line_frac": "重复行比例过高", "dup_line_char_frac": "重复行字符比例过高 · Gopher",
     "top_n_gram": "高频 n-gram 比例过高", "duplicated_n_grams": "重复 n-gram 比例过高",
     **{f"top_{n}_gram": f"高频 {n}-gram 比例过高" for n in range(2, 5)},
     **{f"duplicated_{n}_n_grams": f"重复 {n}-gram 比例过高" for n in range(5, 11)},
     "line_punct_ratio": "行末标点比例不足", "short_line_ratio": "短行比例过高",
-    "char_dup_ratio": "重复行字符比例过高", "list_ratio": "换行与词数比过高", "empty": "空文本",
+    "char_dup_ratio": "重复行字符比例过高 · FineWeb", "list_ratio": "换行与词数比过高", "empty": "空文本",
 }
 
 
@@ -37,7 +37,9 @@ def exclusion_source(work_dir, stage):
 
 def audit_metadata(item, path, stage):
     metadata = dict(item.get("metadata") or {})
-    if not metadata.get("filter_reason"):
+    # Some exports expand metadata into top-level fields.
+    reason = metadata.get("filter_reason") or item.get("filter_reason")
+    if not isinstance(reason, str) or not reason:
         parts = Path(path).parts
         if stage == "language":
             reason = "low_language_score" if "2_below_language_score_threshold" in parts else "language_or_confidence"
@@ -45,8 +47,8 @@ def audit_metadata(item, path, stage):
             reason = "minhash_duplicate"
         else:
             reason = Path(path).parent.name
-        metadata["filter_reason"] = reason
         metadata["filter_reason_source"] = "inferred_from_exclusion_directory"
+    metadata["filter_reason"] = reason
     metadata["cleaning_stage"] = STAGES[stage]
-    metadata["filter_reason_description"] = REASONS.get(metadata["filter_reason"], metadata["filter_reason"])
+    metadata["filter_reason_description"] = REASONS.get(reason, reason)
     return metadata
